@@ -18,29 +18,90 @@ import { ReviewsPage } from './pages/reviews/ReviewsPage';
 import { NotificationsPage } from './pages/notifications/NotificationsPage';
 import { ReportsPage } from './pages/reports/ReportsPage';
 
+const APP_PAGE_IDS = new Set([
+  'dashboard', 'accounts', 'rooms', 'leases', 'inquiries', 'billing', 'reports',
+  'maintenance', 'messages', 'reviews', 'activity', 'profile', 'notifications',
+]);
+
+function pageFromLocation(): string | null {
+  const match = window.location.pathname.match(/^\/app\/([^/]+)\/?$/);
+  return match && APP_PAGE_IDS.has(match[1]) ? match[1] : null;
+}
+
+function appPagePath(pageId: string, rentalSection?: 'rental' | 'applications'): string {
+  const query = pageId === 'leases' && rentalSection === 'applications' ? '?section=applications' : '';
+  return `/app/${pageId}${query}`;
+}
+
 export const App: React.FC = () => {
   const { user, isLoading, logout } = useAuth();
   const logoutRef = useRef(logout);
   logoutRef.current = logout;
-  const [currentPage, setCurrentPage] = useState<string>('dashboard');
-  const [tenantRentalSection, setTenantRentalSection] = useState<'rental' | 'applications'>('rental');
+  const [currentPage, setCurrentPage] = useState<string>(() => pageFromLocation() || 'dashboard');
+  const [tenantRentalSection, setTenantRentalSection] = useState<'rental' | 'applications'>(() =>
+    new URLSearchParams(window.location.search).get('section') === 'applications' ? 'applications' : 'rental'
+  );
   const [messageLeaseId, setMessageLeaseId] = useState<number | null>(null);
   const [isResetRoute, setIsResetRoute] = useState(window.location.pathname === '/reset-password');
   const [notice, setNotice] = useState<NoticeData | null>(null);
   const noticeTimer = useRef<number | null>(null);
 
+  const authResolutionComplete = useRef(false);
+  const previousAuthKey = useRef<string | null>(null);
   useEffect(() => {
-    // Do not carry a previous user's page selection into a new session.
+    if (isLoading) return;
+    const authKey = user ? `${user.id}:${user.role}` : null;
+
+    // Preserve a valid deep link on a normal refresh, but reset page state when
+    // signing in as a different account or ending the current session.
+    if (!authResolutionComplete.current) {
+      authResolutionComplete.current = true;
+      previousAuthKey.current = authKey;
+      if (user) {
+        const initialPage = pageFromLocation();
+        const allowed = initialPage === 'profile' || initialPage === 'notifications'
+          || NAV_ITEMS.some((item) => item.id === initialPage && item.roles.includes(user.role));
+        if (initialPage && allowed) {
+          setCurrentPage(initialPage);
+        } else {
+          setCurrentPage('dashboard');
+          window.history.replaceState({}, '', appPagePath('dashboard'));
+        }
+      }
+      return;
+    }
+
+    if (previousAuthKey.current === authKey) return;
+    previousAuthKey.current = authKey;
     setCurrentPage('dashboard');
     setTenantRentalSection('rental');
     setMessageLeaseId(null);
-  }, [user?.id, user?.role]);
+    if (user) window.history.replaceState({}, '', appPagePath('dashboard'));
+  }, [user?.id, user?.role, isLoading]);
 
   useEffect(() => {
-    const syncResetRoute = () => setIsResetRoute(window.location.pathname.replace(/\/+$/, '') === '/reset-password');
-    window.addEventListener('popstate', syncResetRoute);
-    return () => window.removeEventListener('popstate', syncResetRoute);
-  }, []);
+    const syncLocation = () => {
+      const pathname = window.location.pathname.replace(/\/+$/, '') || '/';
+      setIsResetRoute(pathname === '/reset-password');
+      if (!user || pathname === '/reset-password') return;
+
+      const pageId = pageFromLocation();
+      const allowed = pageId === 'profile' || pageId === 'notifications'
+        || NAV_ITEMS.some((item) => item.id === pageId && item.roles.includes(user.role));
+      if (!pageId || !allowed) {
+        setCurrentPage('dashboard');
+        setTenantRentalSection('rental');
+        window.history.replaceState({}, '', appPagePath('dashboard'));
+        return;
+      }
+
+      setCurrentPage(pageId);
+      setTenantRentalSection(pageId === 'leases' && new URLSearchParams(window.location.search).get('section') === 'applications' ? 'applications' : 'rental');
+      setMessageLeaseId(null);
+    };
+    window.addEventListener('popstate', syncLocation);
+    return () => window.removeEventListener('popstate', syncLocation);
+  }, [user?.id, user?.role]);
 
   const announce = useCallback(
     (message: string, kind: 'success' | 'error' | 'warning' | 'info' = 'success') => {
@@ -90,23 +151,29 @@ export const App: React.FC = () => {
   }
 
   const navigateToPage = (pageId: string) => {
+    let destination = pageId;
+    let rentalSection: 'rental' | 'applications' = 'rental';
     if (user.role === 'tenant' && pageId === 'inquiries') {
-      setTenantRentalSection('applications');
-      setCurrentPage('leases');
-      return;
+      destination = 'leases';
+      rentalSection = 'applications';
     }
     if (user.role === 'admin' && ['leases', 'billing'].includes(pageId)) {
-      setCurrentPage('reports');
-      return;
+      destination = 'reports';
     }
     if (user.role === 'admin' && pageId === 'inquiries') {
-      setCurrentPage('dashboard');
-      return;
+      destination = 'dashboard';
     }
-    if (user.role === 'tenant' && pageId === 'leases') setTenantRentalSection('rental');
-    const isCommonPage = pageId === 'profile' || pageId === 'notifications';
-    const isAllowedPage = NAV_ITEMS.some((item) => item.id === pageId && item.roles.includes(user.role));
-    setCurrentPage(isCommonPage || isAllowedPage ? pageId : 'dashboard');
+    if (user.role === 'tenant' && pageId === 'leases') rentalSection = 'rental';
+    const isCommonPage = destination === 'profile' || destination === 'notifications';
+    const isAllowedPage = NAV_ITEMS.some((item) => item.id === destination && item.roles.includes(user.role));
+    if (!isCommonPage && !isAllowedPage) destination = 'dashboard';
+
+    setCurrentPage(destination);
+    if (destination === 'leases') setTenantRentalSection(rentalSection);
+    const target = appPagePath(destination, rentalSection);
+    if (`${window.location.pathname}${window.location.search}` !== target) {
+      window.history.pushState({}, '', target);
+    }
   };
 
   const contactLandlord = (leaseId: number) => {
