@@ -266,11 +266,29 @@ h3 {
 .brand-text small {
   display: block;
   margin-top: 3px;
-  color: #94a3b8;
+  color: #D5E8DC;
   font-size: 0.74rem;
   letter-spacing: 0.5px;
   text-transform: uppercase;
   font-weight: 600;
+}
+
+.landing-top .brand {
+  padding-bottom: 0;
+  border-bottom: 0;
+  color: #065F46;
+}
+
+.landing-top .brand-text small {
+  color: #065F46;
+}
+
+:root[data-theme="dark"] .landing-top .brand {
+  color: #FFF8E7;
+}
+
+:root[data-theme="dark"] .landing-top .brand-text small {
+  color: #D5E8DC;
 }
 
 .nav-list {
@@ -1962,16 +1980,19 @@ td {
 .auth-brand-text strong {
   font-size: 1.25rem;
   font-weight: 800;
-  color: var(--text);
+  color: #065F46;
   letter-spacing: -0.01em;
 }
 
 .auth-brand-text small {
   font-size: 0.76rem;
   font-weight: 600;
-  color: var(--muted);
+  color: #065F46;
   letter-spacing: 0.01em;
 }
+
+:root[data-theme="dark"] .auth-brand-text strong { color: #FFF8E7; }
+:root[data-theme="dark"] .auth-brand-text small { color: #D5E8DC; }
 
 .auth-card .eyebrow {
   font-size: 0.7rem;
