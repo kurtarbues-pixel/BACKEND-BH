@@ -11,6 +11,8 @@ class LeaseResource extends JsonResource
     {
         return [
             'id' => $this->id,
+            'room_id' => $this->room_id,
+            'inquiry_id' => $this->inquiry_id,
             'start_date' => $this->start_date?->toDateString(),
             'end_date' => $this->end_date?->toDateString(),
             'monthly_rent' => $this->monthly_rent,
@@ -19,17 +21,6 @@ class LeaseResource extends JsonResource
             'agreement_status' => $this->agreement_status,
             'agreement_accepted_at' => $this->agreement_accepted_at,
             'agreement_snapshot' => $this->agreementSnapshot(),
-            'inspections' => $this->whenLoaded('inspections', fn () => $this->inspections->map(fn ($inspection) => [
-                'id' => $inspection->id,
-                'kind' => $inspection->kind,
-                'inspection_date' => $inspection->inspection_date?->toDateString(),
-                'condition' => $inspection->condition,
-                'notes' => $inspection->notes,
-                'damages_amount' => $inspection->damages_amount,
-                'damage_description' => $inspection->damage_description,
-                'status' => $inspection->status,
-                'completed_at' => $inspection->completed_at,
-            ])),
             'room' => $this->whenLoaded('room', fn () => new RoomResource($this->room)),
             'tenant' => $this->whenLoaded('tenant', fn () => $this->tenant->toAuthArray()),
             'landlord' => $this->whenLoaded('landlord', fn () => $this->landlord->toAuthArray()),

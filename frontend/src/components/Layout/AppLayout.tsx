@@ -6,7 +6,7 @@ import { Notice, NoticeData } from '../Common/Notice';
 import { ThemeToggle } from '../Common/ThemeToggle';
 import { BootstrapIcon } from '../Common/BootstrapIcon';
 import { Role } from '../../types';
-import { formatBusinessDateTime } from '../../utils/date';
+import { formatBusinessDateTime, getTodayDateString } from '../../utils/date';
 import { notificationDestination } from '../../utils/notifications';
 
 export interface NavItem {
@@ -32,7 +32,6 @@ export const NAV_ITEMS: NavItem[] = [
   { id: 'maintenance', label: 'Maintenance', roles: ['landlord', 'tenant'], icon: 'wrench' },
   { id: 'messages', label: 'Messages', roles: ['landlord', 'tenant'], icon: 'chat' },
   { id: 'reviews', label: 'Review Moderation', roles: ['admin'], icon: 'stars' },
-  { id: 'reviews', label: 'Reviews', roles: ['tenant'], icon: 'stars' },
   { id: 'activity', label: 'Activity Log', roles: ['admin'], icon: 'activity' },
 ];
 
@@ -150,6 +149,11 @@ export const AppLayout: React.FC<AppLayoutProps> = ({
     : currentPage === 'notifications'
       ? { label: 'Notifications' }
     : navigationItems.find((item) => item.id === currentPage) || navigationItems[0];
+  const headerDate = user.role === 'admin'
+    ? new Intl.DateTimeFormat('en-US', {
+      weekday: 'short', month: 'short', day: '2-digit', year: 'numeric', timeZone: 'Asia/Manila',
+    }).format(new Date(`${getTodayDateString()}T12:00:00+08:00`))
+    : null;
   const userInitials = user.name
     ? user.name.split(' ').map((n) => n[0]).filter(Boolean).slice(0, 2).join('').toUpperCase()
     : user.email.substring(0, 2).toUpperCase();
@@ -252,7 +256,8 @@ export const AppLayout: React.FC<AppLayoutProps> = ({
               <button ref={notificationButtonRef} type="button" className="icon-button notification-button" aria-label={`Notifications${unreadCount ? `, ${unreadCount} unread` : ''}`} aria-expanded={notificationsOpen} aria-controls="notification-dropdown-panel" onClick={() => { setNotificationsOpen((open) => !open); setAccountMenuOpen(false); }}><BootstrapIcon name="bell" />{unreadCount > 0 && <span className="notification-count">{unreadCount > 99 ? '99+' : unreadCount}</span>}</button>
               {notificationsOpen && createPortal(<div ref={notificationPanelRef} id="notification-dropdown-panel" role="dialog" aria-label="Notifications" className="header-dropdown notification-dropdown notification-dropdown-portal" style={{ top: notificationPanelPosition.top, left: notificationPanelPosition.left }}><div className="notification-dropdown-heading"><strong>Notifications</strong><button type="button" onClick={() => void markAllRead()} disabled={!unreadCount}>Mark all as read</button></div>{notifications.length ? notifications.slice(0, 8).map((item) => <button type="button" key={item.id} className={`notification-item ${item.read_at ? '' : 'unread'}`} onClick={() => void openNotification(item)}><b>{item.title}</b><span>{item.body}</span><small>{formatBusinessDateTime(item.created_at)}{!item.read_at && ' · Unread'}</small></button>) : <p className="muted">No notifications yet.</p>}<button type="button" className="notification-see-all" onClick={() => { onNavigate('notifications'); setNotificationsOpen(false); }}>See All Notifications</button></div>, document.body)}
             </div>
-            <div className="header-menu-wrap"><button type="button" className="account-pill" title={user.email} aria-label={`Account menu for ${user.name}`} aria-expanded={accountMenuOpen} onClick={() => { setAccountMenuOpen((open) => !open); setNotificationsOpen(false); }}><div className="avatar-circle" aria-hidden="true">{userInitials}</div><div className="account-info"><strong>{user.name}</strong><span>{user.email}</span></div><BootstrapIcon name="person" className="account-menu-icon" /></button>{accountMenuOpen && <div className="header-dropdown account-dropdown"><button type="button" onClick={openProfile}><BootstrapIcon name="person-gear" /> Account settings</button></div>}</div>
+            {headerDate && <div className="admin-date-badge topbar-date-badge" aria-label={`Today, ${headerDate}`}><BootstrapIcon name="calendar" className="calendar-icon" /><span>{headerDate}</span></div>}
+            <div className="header-menu-wrap"><button type="button" className="account-pill" title={user.email} aria-label={`Account menu for ${user.name}`} aria-expanded={accountMenuOpen} onClick={() => { setAccountMenuOpen((open) => !open); setNotificationsOpen(false); }}><div className="avatar-circle" aria-hidden="true">{userInitials}</div><div className="account-info"><strong>{user.name}</strong><span>{user.email}</span></div><BootstrapIcon name="person" className="account-menu-icon" /></button>{accountMenuOpen && <div className="header-dropdown account-dropdown"><button type="button" onClick={openProfile}><BootstrapIcon name="gear" className="account-settings-icon" /> Account settings</button></div>}</div>
             <button
               type="button"
               className="button secondary signout-btn"

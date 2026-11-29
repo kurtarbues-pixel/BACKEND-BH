@@ -5,6 +5,7 @@ import { EmptyState } from '../Common/States';
 import { StatusBadge } from '../Common/StatusBadge';
 import { PaymentReceipt } from './PaymentReceipt';
 import { formatBusinessDateTime } from '../../utils/date';
+import { formatSpaceIdentifier } from '../../utils/roomTerminology';
 
 interface PaymentHistoryProps {
   invoices: Invoice[];
@@ -37,10 +38,10 @@ export const PaymentHistory: React.FC<PaymentHistoryProps> = ({ invoices, landlo
       <div className="panel-body">
         {rows.length === 0 ? <EmptyState message="No payment activity has been recorded yet." /> : <div className="table-scroll">
           <table>
-            <thead><tr>{landlordOrAdmin && <th>Tenant</th>}<th>Room</th><th>Invoice</th><th>Reference</th><th>Method</th><th>Amount</th><th>Status</th><th>Date</th><th>Receipt</th></tr></thead>
+            <thead><tr>{landlordOrAdmin && <th>Tenant</th>}<th>Rental space</th><th>Invoice</th><th>Reference</th><th>Method</th><th>Amount</th><th>Status</th><th>Date</th><th>Receipt</th></tr></thead>
             <tbody>{rows.map(({ payment, invoice }) => <tr key={payment.id}>
               {landlordOrAdmin && <td>{invoice.lease?.tenant?.name || 'Tenant'}</td>}
-              <td>{invoice.lease?.room?.room_number ? `Room ${invoice.lease.room.room_number}` : '—'}</td>
+              <td>{invoice.lease?.room?.room_number ? formatSpaceIdentifier(invoice.lease.room.room_number) : '—'}</td>
               <td>{invoice.invoice_number || `INV-${String(invoice.id).padStart(6, '0')}`} · {invoice.billing_period}</td>
               <td>{payment.reference_number || '—'}</td>
               <td>{methodLabels[payment.method] || payment.method}</td>

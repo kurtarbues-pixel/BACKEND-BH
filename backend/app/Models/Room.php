@@ -7,6 +7,7 @@ use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
 use Illuminate\Database\Eloquent\Relations\HasMany;
 use Illuminate\Database\Eloquent\Relations\HasOne;
+use App\Support\BusinessTime;
 
 class Room extends Model
 {
@@ -20,6 +21,14 @@ class Room extends Model
         'capacity',
         'description',
         'location',
+        'province',
+        'province_code',
+        'province_type',
+        'city_municipality',
+        'city_municipality_code',
+        'barangay',
+        'barangay_code',
+        'street_landmark',
         'price',
         'amenities',
         'status',
@@ -37,6 +46,19 @@ class Room extends Model
     public function landlord(): BelongsTo
     {
         return $this->belongsTo(User::class, 'landlord_id');
+    }
+
+    public function formattedLocation(): string
+    {
+        if (! $this->province || ! $this->city_municipality || ! $this->barangay) {
+            return (string) ($this->street_landmark ?: $this->location);
+        }
+
+        $administrativeArea = $this->province_type === 'independent' ? null : $this->province;
+
+        return collect([$this->street_landmark ?: $this->location, $this->barangay, $this->city_municipality, $administrativeArea])
+            ->filter(fn ($part) => filled($part))
+            ->implode(', ');
     }
 
     public function images(): HasMany
@@ -69,6 +91,17 @@ class Room extends Model
         return $this->hasOne(Lease::class)->where('status', 'active');
     }
 
+    /** Current occupants only; upcoming or past lease dates are not current occupancy. */
+    public function currentLeases(): HasMany
+    {
+        $today = BusinessTime::date();
+
+        return $this->hasMany(Lease::class)
+            ->where('status', 'active')
+            ->whereDate('start_date', '<=', $today)
+            ->where(fn ($query) => $query->whereNull('end_date')->orWhereDate('end_date', '>=', $today));
+    }
+
     public function pendingOffer(): HasOne
     {
         return $this->hasOne(Inquiry::class)
@@ -83,9 +116,17 @@ class Room extends Model
             ->when($filters['search'] ?? null, fn ($q, $search) => $q->where(function ($matches) use ($search) {
                 $matches->where('title', 'like', '%'.$search.'%')
                     ->orWhere('room_number', 'like', '%'.$search.'%')
-                    ->orWhere('location', 'like', '%'.$search.'%');
+                    ->orWhere('location', 'like', '%'.$search.'%')
+                    ->orWhere('province', 'like', '%'.$search.'%')
+                    ->orWhere('city_municipality', 'like', '%'.$search.'%')
+                    ->orWhere('barangay', 'like', '%'.$search.'%');
             }))
-            ->when($filters['location'] ?? null, fn ($q, $location) => $q->where('location', 'like', '%'.$location.'%'))
+            ->when($filters['location'] ?? null, fn ($q, $location) => $q->where(function ($matches) use ($location) {
+                $matches->where('location', 'like', '%'.$location.'%')
+                    ->orWhere('province', 'like', '%'.$location.'%')
+                    ->orWhere('city_municipality', 'like', '%'.$location.'%')
+                    ->orWhere('barangay', 'like', '%'.$location.'%');
+            }))
             ->when($filters['min_price'] ?? null, fn ($q, $min) => $q->where('price', '>=', $min))
             ->when($filters['max_price'] ?? null, fn ($q, $max) => $q->where('price', '<=', $max))
             ->when($filters['status'] ?? null, fn ($q, $status) => $q->where('status', $status))

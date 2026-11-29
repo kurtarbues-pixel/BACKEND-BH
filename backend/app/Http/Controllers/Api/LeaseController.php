@@ -11,9 +11,11 @@ use App\Models\Lease;
 use App\Models\PendingCharge;
 use App\Models\Room;
 use App\Models\User;
-use App\Models\LeaseInspection;
 use App\Models\Invoice;
+use App\Models\Inquiry;
+use App\Models\Notification;
 use App\Services\ActivityLogger;
+use App\Services\LeaseLifecycleService;
 use App\Services\RoomAvailabilityService;
 use App\Services\LeaseAgreementPdf;
 use App\Services\TenantActiveRental;
@@ -61,7 +63,7 @@ class LeaseController extends Controller
                 'active_room_id' => $room->id,
                 'agreement_status' => 'pending',
             ]);
-            $room->update(['status' => 'occupied']);
+            $room->update(['status' => $startDate > BusinessTime::date() ? 'reserved' : 'occupied']);
 
             return $lease->load(['room.images', 'room.landlord', 'tenant.role', 'landlord.role', 'charges']);
         });
@@ -74,7 +76,7 @@ class LeaseController extends Controller
     public function index(Request $request)
     {
         $user = $request->user();
-        $query = Lease::query()->with(['room.images', 'room.landlord', 'tenant.role', 'landlord.role', 'charges', 'inspections']);
+        $query = Lease::query()->with(['room.images', 'room.landlord', 'tenant.role', 'landlord.role', 'charges']);
 
         if ($user->isTenant()) {
             $query->where('tenant_id', $user->id);
@@ -92,19 +94,32 @@ class LeaseController extends Controller
         abort_unless($request->user()->isAdmin() || $request->user()->can('update', $lease), 403);
 
         $data = $request->validated();
-        $termsChanged = collect(['start_date', 'end_date', 'monthly_rent'])
-            ->contains(fn ($field) => array_key_exists($field, $data) && (string) $data[$field] !== (string) $lease->{$field});
-        if ($termsChanged && $lease->moveInInspection()->exists()) {
-            throw ValidationException::withMessages(['lease' => 'Lease terms cannot be changed after move-in has been recorded.']);
+        $termsChanged = collect(['start_date', 'end_date', 'monthly_rent'])->contains(function ($field) use ($data, $lease) {
+            if (! array_key_exists($field, $data)) return false;
+
+            if ($field === 'monthly_rent') {
+                return bccomp((string) $data[$field], (string) $lease->monthly_rent, 2) !== 0;
+            }
+
+            $newDate = $data[$field] ? \Illuminate\Support\Carbon::parse($data[$field])->toDateString() : null;
+            $currentDate = $lease->{$field}?->toDateString();
+
+            return $newDate !== $currentDate;
+        });
+        if ($termsChanged && $lease->status !== 'draft') {
+            throw ValidationException::withMessages(['lease' => 'Accepted or active lease terms cannot be edited. Use an explicit lease amendment process.']);
+        }
+        if ($termsChanged && $lease->agreement_status === 'accepted') {
+            throw ValidationException::withMessages(['lease' => 'Accepted lease terms cannot be edited. Use an explicit lease amendment process.']);
         }
         $availability->assertAvailable(
             $lease->room,
             $data['start_date'] ?? $lease->start_date->toDateString(),
             array_key_exists('end_date', $data) ? $data['end_date'] : $lease->end_date?->toDateString(),
-            null,
+            $lease->inquiry_id,
             $lease->id,
         );
-        if ($termsChanged && $lease->agreement_status === 'accepted') {
+        if ($termsChanged && $lease->status === 'draft') {
             $data['agreement_status'] = 'pending';
             $data['agreement_accepted_at'] = null;
             $data['agreement_accepted_ip'] = null;
@@ -112,20 +127,188 @@ class LeaseController extends Controller
         }
         $lease->update($data);
 
+        if ($termsChanged && $lease->status === 'draft') {
+            Notification::create([
+                'user_id' => $lease->tenant_id,
+                'type' => 'lease.agreement_ready',
+                'title' => 'Lease Terms Updated',
+                'body' => 'Your landlord updated the unaccepted lease terms. Review the current rent and dates in My Rental.',
+                'data' => ['lease_id' => $lease->id, 'room_id' => $lease->room_id, 'inquiry_id' => $lease->inquiry_id],
+            ]);
+        }
+
         ActivityLogger::log('lease.updated', $lease);
 
         return new LeaseResource($lease->fresh(['room.images', 'room.landlord', 'tenant.role', 'landlord.role', 'charges']));
     }
 
-    public function acceptAgreement(Request $request, Lease $lease)
+    public function submitDraftForAcceptance(Request $request, Lease $lease, RoomAvailabilityService $availability, TenantActiveRental $tenantRental)
+    {
+        abort_unless($request->user()->isLandlord() && (int) $lease->landlord_id === (int) $request->user()->id, 404);
+
+        return DB::transaction(function () use ($request, $lease, $availability, $tenantRental) {
+            $tenantRental->lockTenant((int) $lease->tenant_id);
+            $locked = Lease::query()->whereKey($lease->id)->lockForUpdate()->firstOrFail();
+            if ($locked->status !== 'draft' || $locked->agreement_status !== 'draft') {
+                throw ValidationException::withMessages(['lease' => 'Only a draft awaiting landlord review can be sent to the tenant.']);
+            }
+
+            $inquiry = Inquiry::query()->whereKey($locked->inquiry_id)->lockForUpdate()->firstOrFail();
+            $room = Room::query()->whereKey($locked->room_id)->lockForUpdate()->firstOrFail();
+            if ($inquiry->status !== Inquiry::CONVERTED
+                || (int) $inquiry->tenant_id !== (int) $locked->tenant_id
+                || (int) $inquiry->room_id !== (int) $locked->room_id
+                || (int) $room->landlord_id !== (int) $locked->landlord_id
+                || (int) $request->user()->id !== (int) $room->landlord_id) {
+                abort(404);
+            }
+
+            $this->validateDraftTerms($locked);
+            $tenantRental->assertNoActiveLease($locked->tenant_id);
+            $availability->assertAvailable($room, $locked->start_date->toDateString(), $locked->end_date?->toDateString(), null, $locked->id);
+
+            $locked->agreement_status = 'pending';
+            $locked->save();
+            $room->update(['status' => 'reserved']);
+            Notification::create([
+                'user_id' => $locked->tenant_id,
+                'type' => 'lease.agreement_ready',
+                'title' => 'Lease Agreement Ready to Review',
+                'body' => 'Your landlord prepared the draft for Room '.$room->room_number.'. Review the terms in My Rental.',
+                'data' => ['lease_id' => $locked->id, 'inquiry_id' => $inquiry->id, 'room_id' => $room->id],
+            ]);
+            ActivityLogger::log('lease.draft_sent_for_acceptance', $locked);
+
+            return new LeaseResource($locked->fresh(['room.images', 'room.landlord', 'tenant.role', 'landlord.role', 'charges']));
+        });
+    }
+
+    public function activateDraft(Request $request, Lease $lease, TenantActiveRental $tenantRental, RoomAvailabilityService $availability)
+    {
+        abort_unless($request->user()->isLandlord() && (int) $lease->landlord_id === (int) $request->user()->id, 404);
+        $tenantId = (int) Lease::query()->whereKey($lease->id)->value('tenant_id');
+
+        return DB::transaction(function () use ($request, $lease, $tenantRental, $availability, $tenantId) {
+            $tenantRental->lockTenant($tenantId);
+            $locked = Lease::query()->whereKey($lease->id)->lockForUpdate()->firstOrFail();
+
+            // A repeated activation request is harmless and does not send another notification.
+            if ($locked->status === 'active' && $locked->inquiry_id) {
+                abort_unless((int) $locked->landlord_id === (int) $request->user()->id, 404);
+                $activeRoom = Room::query()->whereKey($locked->room_id)->firstOrFail();
+                abort_unless((int) $activeRoom->landlord_id === (int) $request->user()->id, 404);
+                return new LeaseResource($locked->fresh(['room.images', 'room.landlord', 'tenant.role', 'landlord.role', 'charges']));
+            }
+            if ($locked->status !== 'draft' || ! $locked->inquiry_id) {
+                throw ValidationException::withMessages(['lease' => 'Only an application-based draft lease can be activated here.']);
+            }
+
+            $inquiry = Inquiry::query()->whereKey($locked->inquiry_id)->lockForUpdate()->firstOrFail();
+            $room = Room::query()->whereKey($locked->room_id)->lockForUpdate()->firstOrFail();
+            if ($inquiry->status !== Inquiry::CONVERTED
+                || (int) $inquiry->tenant_id !== (int) $locked->tenant_id
+                || (int) $inquiry->room_id !== (int) $locked->room_id
+                || (int) $room->landlord_id !== (int) $locked->landlord_id
+                || (int) $request->user()->id !== (int) $room->landlord_id) {
+                abort(404);
+            }
+            if ($locked->agreement_status !== 'accepted' || ! $locked->agreement_accepted_at) {
+                throw ValidationException::withMessages(['agreement' => 'The tenant must accept the completed lease agreement before activation.']);
+            }
+
+            $this->validateDraftTerms($locked);
+            $tenantRental->assertNoActiveLease($locked->tenant_id);
+            $availability->assertAvailable($room, $locked->start_date->toDateString(), $locked->end_date?->toDateString(), null, $locked->id);
+
+            if (Lease::query()->where('room_id', $room->id)->where('status', 'active')->exists()) {
+                throw ValidationException::withMessages(['room' => 'This room already has an active lease.']);
+            }
+
+            $locked->update(['status' => 'active', 'active_room_id' => $room->id]);
+            $room->update(['status' => $locked->start_date->toDateString() > BusinessTime::date() ? 'reserved' : 'occupied']);
+            Notification::create([
+                'user_id' => $locked->tenant_id,
+                'type' => 'lease.activated',
+                'title' => 'Lease Activated',
+                'body' => 'Your lease for Room '.$room->room_number.' is active.',
+                'data' => ['lease_id' => $locked->id, 'room_id' => $room->id],
+            ]);
+            ActivityLogger::log('lease.activated', $locked);
+
+            return new LeaseResource($locked->fresh(['room.images', 'room.landlord', 'tenant.role', 'landlord.role', 'charges']));
+        });
+    }
+
+    private function validateDraftTerms(Lease $lease): void
+    {
+        if (! $lease->start_date || (float) $lease->monthly_rent <= 0) {
+            throw ValidationException::withMessages(['lease' => 'A valid start date and monthly rent are required before the lease can continue.']);
+        }
+        if ($lease->end_date && $lease->end_date->lessThanOrEqualTo($lease->start_date)) {
+            throw ValidationException::withMessages(['end_date' => 'The lease end date must be after its start date.']);
+        }
+    }
+
+    public function acceptAgreement(Request $request, Lease $lease, TenantActiveRental $tenantRental, RoomAvailabilityService $availability)
     {
         abort_unless($request->user()->isTenant() && $lease->tenant_id === $request->user()->id, 404);
         $request->validate(['agreement_accepted' => ['required', 'accepted']]);
+        $tenantId = (int) $lease->tenant_id;
 
-        return DB::transaction(function () use ($request, $lease) {
+        return DB::transaction(function () use ($request, $lease, $tenantRental, $availability, $tenantId) {
+            $tenantRental->lockTenant($tenantId);
             $locked = Lease::with(['room', 'tenant', 'landlord'])->whereKey($lease->id)->lockForUpdate()->firstOrFail();
-            if ($locked->status !== 'active' || $locked->agreement_status === 'accepted') {
+            if ($locked->agreement_status === 'accepted' && $locked->status === 'active') {
+                return response()->json(['lease' => new LeaseResource($locked->load(['room.images', 'tenant.role', 'landlord.role', 'charges']))]);
+            }
+            if (! in_array($locked->status, ['active', 'draft'], true)
+                || $locked->agreement_status !== 'pending') {
                 throw ValidationException::withMessages(['agreement' => 'This lease agreement is no longer awaiting acceptance.']);
+            }
+
+            if ((int) $locked->room?->landlord_id !== (int) $locked->landlord_id) {
+                abort(404);
+            }
+
+            $wasDraft = $locked->status === 'draft';
+            $inquiry = null;
+            if ($wasDraft) {
+                if (! $locked->inquiry_id) {
+                    throw ValidationException::withMessages(['lease' => 'This draft is not linked to an approved room application.']);
+                }
+                $lockedRoom = Room::query()->whereKey($locked->room_id)->lockForUpdate()->firstOrFail();
+                $locked->setRelation('room', $lockedRoom);
+                $inquiry = Inquiry::query()->whereKey($locked->inquiry_id)->lockForUpdate()->firstOrFail();
+                if ((int) $inquiry->tenant_id !== $tenantId || (int) $inquiry->room_id !== (int) $locked->room_id) {
+                    abort(404);
+                }
+                if ($inquiry->status === Inquiry::APPROVED
+                    && (! $inquiry->offer_expires_at || $inquiry->offer_expires_at->isPast())) {
+                    throw ValidationException::withMessages(['agreement' => 'This lease review period has expired. Contact the landlord to submit a new request.']);
+                }
+                if (! in_array($inquiry->status, [Inquiry::APPROVED, Inquiry::CONVERTED], true)) {
+                    throw ValidationException::withMessages(['agreement' => 'This room request is no longer eligible for lease acceptance.']);
+                }
+                if (Lease::query()->where('room_id', $locked->room_id)->where('status', 'active')->where('id', '!=', $locked->id)->exists()) {
+                    throw ValidationException::withMessages(['room' => 'This room already has an active lease.']);
+                }
+                if (Lease::query()->where('tenant_id', $tenantId)->where('status', 'active')->where('id', '!=', $locked->id)->exists()) {
+                    throw ValidationException::withMessages(['rental' => 'You already have an active rental.']);
+                }
+
+                $availability->assertAvailable(
+                    $locked->room,
+                    $locked->start_date->toDateString(),
+                    $locked->end_date?->toDateString(),
+                    $inquiry->id,
+                    $locked->id,
+                );
+            } elseif (Lease::query()->where('tenant_id', $tenantId)->where('status', 'active')->where('id', '!=', $locked->id)->exists()) {
+                throw ValidationException::withMessages(['rental' => 'You already have another active rental.']);
+            }
+
+            if (! $locked->start_date || (float) $locked->monthly_rent <= 0) {
+                throw ValidationException::withMessages(['lease' => 'The lease must have a valid start date and monthly rent before acceptance.']);
             }
 
             $locked->agreement_status = 'accepted';
@@ -136,22 +319,53 @@ class LeaseController extends Controller
                 'tenant_name' => $locked->tenant?->name ?? 'Tenant',
                 'room_number' => $locked->room?->room_number ?? '—',
                 'room_title' => $locked->room?->title ?? 'Rental room',
-                'location' => $locked->room?->location ?? '',
+                'location' => $locked->room?->formattedLocation() ?? '',
                 'monthly_rent' => (string) $locked->monthly_rent,
                 'start_date' => $locked->start_date?->toDateString(),
                 'end_date' => $locked->end_date?->toDateString(),
             ];
+            if ($wasDraft) {
+                $locked->status = 'active';
+                $locked->active_room_id = $locked->room_id;
+            }
             $locked->save();
+
+            if ($wasDraft && $inquiry) {
+                $inquiry->update(['status' => Inquiry::CONVERTED, 'offer_expires_at' => null]);
+                $locked->room->update([
+                    'status' => $locked->start_date->toDateString() > BusinessTime::date() ? 'reserved' : 'occupied',
+                ]);
+            }
             ActivityLogger::log('lease.agreement_accepted', $locked);
 
-            return response()->json(['lease' => new LeaseResource($locked->load(['room.images', 'tenant.role', 'landlord.role', 'charges', 'inspections']))]);
+            if ($wasDraft) {
+                $startsLater = $locked->start_date->toDateString() > BusinessTime::date();
+                Notification::create([
+                    'user_id' => $locked->landlord_id,
+                    'type' => 'lease.activated',
+                    'title' => 'Tenant Accepted — Lease Active',
+                    'body' => $locked->tenant?->name.' accepted the lease for Room '.$locked->room?->room_number.'.'.($startsLater ? ' It is reserved until '.$locked->start_date->toDateString().'.' : ' The room is now occupied.'),
+                    'data' => ['lease_id' => $locked->id, 'inquiry_id' => $locked->inquiry_id, 'room_id' => $locked->room_id],
+                ]);
+                ActivityLogger::log('lease.activated', $locked);
+            } elseif ($locked->landlord_id) {
+                Notification::create([
+                    'user_id' => $locked->landlord_id,
+                    'type' => 'lease.agreement_accepted',
+                    'title' => 'Tenant Accepted the Lease Agreement',
+                    'body' => $locked->tenant?->name.' accepted the lease terms for Room '.$locked->room?->room_number.'.',
+                    'data' => ['lease_id' => $locked->id, 'room_id' => $locked->room_id],
+                ]);
+            }
+
+            return response()->json(['lease' => new LeaseResource($locked->load(['room.images', 'tenant.role', 'landlord.role', 'charges']))]);
         });
     }
 
     public function agreementPdf(Request $request, Lease $lease, LeaseAgreementPdf $pdf)
     {
         $this->authorize('view', $lease);
-        $lease->load(['room', 'tenant', 'landlord', 'charges', 'invoices', 'inspections']);
+        $lease->load(['room', 'tenant', 'landlord', 'charges', 'invoices']);
         $filename = 'BoardEase-Lease-Agreement-'.$lease->id.'.pdf';
 
         return response($pdf->generate($lease), 200, [
@@ -161,119 +375,21 @@ class LeaseController extends Controller
         ]);
     }
 
-    public function inspection(Request $request, Lease $lease)
+    public function end(Request $request, Lease $lease, LeaseLifecycleService $lifecycle)
     {
-        abort_unless($request->user()->isAdmin() || $request->user()->can('update', $lease), 403);
+        abort_unless($request->user()->isAdmin() || $request->user()->can('end', $lease), 403);
         $data = $request->validate([
-            'kind' => ['required', 'in:move_in,move_out'],
-            'inspection_date' => ['required', 'date'],
-            'condition' => ['required', 'string', 'max:10000'],
-            'notes' => ['nullable', 'string', 'max:10000'],
             'damages_amount' => ['nullable', 'numeric', 'min:0', 'max:99999999.99'],
             'damage_description' => ['nullable', 'string', 'max:1000'],
         ]);
 
-        return DB::transaction(function () use ($request, $lease, $data) {
-            $locked = Lease::with('room')->whereKey($lease->id)->lockForUpdate()->firstOrFail();
-            if ($locked->status !== 'active') {
-                throw ValidationException::withMessages(['lease' => 'Inspections can only be recorded for an active lease.']);
-            }
-            $inspectionDate = $data['inspection_date'];
-            if ($inspectionDate > BusinessTime::date()) {
-                throw ValidationException::withMessages(['inspection_date' => 'A completed inspection cannot be dated in the future.']);
-            }
-            if ($inspectionDate < $locked->start_date->toDateString()) {
-                throw ValidationException::withMessages(['inspection_date' => 'The inspection date cannot be before the lease start date.']);
-            }
-            if ($data['kind'] === 'move_in') {
-                if ($locked->agreement_status !== 'accepted') {
-                    throw ValidationException::withMessages(['agreement' => 'The tenant must accept the lease agreement before move-in.']);
-                }
-                if ($locked->moveInInspection()->exists()) {
-                    throw ValidationException::withMessages(['kind' => 'A move-in inspection is already recorded.']);
-                }
-            } else {
-                $moveIn = $locked->moveInInspection()->first();
-                if (! $moveIn && $locked->agreement_status !== 'legacy') {
-                    throw ValidationException::withMessages(['kind' => 'Record the move-in inspection before move-out.']);
-                }
-                if ($moveIn && $inspectionDate < $moveIn->inspection_date->toDateString()) {
-                    throw ValidationException::withMessages(['inspection_date' => 'Move-out cannot be dated before the recorded move-in inspection.']);
-                }
-            }
+        $endedLease = $lifecycle->end(
+            $lease,
+            (float) ($data['damages_amount'] ?? 0),
+            $data['damage_description'] ?? null,
+        );
 
-            $inspection = LeaseInspection::create([
-                'lease_id' => $locked->id,
-                'recorded_by' => $request->user()->id,
-                'kind' => $data['kind'],
-                'inspection_date' => $data['inspection_date'],
-                'condition' => $data['condition'],
-                'notes' => $data['notes'] ?? null,
-                'damages_amount' => $data['damages_amount'] ?? 0,
-                'damage_description' => $data['damage_description'] ?? null,
-                'status' => 'completed',
-                'completed_at' => now(),
-            ]);
-
-            if ($data['kind'] === 'move_in') {
-                $locked->room->update(['status' => 'occupied', 'active_room_id' => $locked->room_id]);
-            } else {
-                $locked->update(['status' => 'ended', 'end_date' => $data['inspection_date'], 'active_room_id' => null]);
-                if ((float) ($data['damages_amount'] ?? 0) > 0) {
-                    $damage = PendingCharge::create([
-                        'lease_id' => $locked->id,
-                        'category' => 'OTHER',
-                        'description' => substr(trim('Move-out damage: '.($data['damage_description'] ?? 'Not specified')), 0, 255),
-                        'amount' => $data['damages_amount'],
-                        'status' => 'pending',
-                    ]);
-                    $invoice = $locked->invoices()->whereIn('status', [Invoice::UNPAID, Invoice::PARTIAL, Invoice::OVERDUE])->latest('billing_period')->first();
-                    if ($invoice) {
-                        $invoice->additional_charges_total = bcadd((string) $invoice->additional_charges_total, (string) $damage->amount, 2);
-                        $invoice->total_amount_due = bcadd((string) $invoice->total_amount_due, (string) $damage->amount, 2);
-                        $invoice->save();
-                    } else {
-                        $period = BusinessTime::period();
-                        while ($locked->invoices()->where('billing_period', $period)->exists()) {
-                            $period = \Carbon\Carbon::createFromFormat('Y-m', $period)->addMonth()->format('Y-m');
-                        }
-                        $invoice = Invoice::create([
-                            'lease_id' => $locked->id,
-                            'billing_period' => $period,
-                            'base_rent' => 0,
-                            'additional_charges_total' => $damage->amount,
-                            'total_amount_due' => $damage->amount,
-                            'amount_paid' => 0,
-                            'status' => Invoice::UNPAID,
-                            'due_date' => BusinessTime::today()->addDays(5)->toDateString(),
-                        ]);
-                    }
-                    $damage->update(['status' => 'billed', 'invoice_id' => $invoice->id]);
-                }
-                $hasOffer = $locked->room->inquiries()->where('status', 'approved')->where('offer_expires_at', '>', now())->exists();
-                $locked->room->update(['status' => $hasOffer ? 'reserved' : 'available']);
-            }
-
-            ActivityLogger::log('lease.'.$data['kind'].'_inspection', $inspection, ['lease_id' => $locked->id]);
-            $locked->refresh()->load(['room.images', 'room.landlord', 'tenant.role', 'landlord.role', 'charges', 'inspections']);
-
-            return response()->json(['inspection' => $inspection, 'lease' => new LeaseResource($locked)]);
-        });
-    }
-
-    public function end(Request $request, Lease $lease)
-    {
-        abort_unless($request->user()->isAdmin() || $request->user()->can('end', $lease), 403);
-
-        if (! $lease->isActive()) {
-            throw ValidationException::withMessages([
-                'lease' => 'This lease is already ended.',
-            ]);
-        }
-
-        throw ValidationException::withMessages([
-            'lease' => 'Complete a move-out inspection to end this lease and release the room.',
-        ]);
+        return response()->json(['lease' => new LeaseResource($endedLease)]);
     }
 
     public function storeCharge(StoreChargeRequest $request, Lease $lease)

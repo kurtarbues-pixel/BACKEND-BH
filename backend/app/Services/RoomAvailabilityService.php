@@ -6,6 +6,7 @@ use App\Models\Inquiry;
 use App\Models\Lease;
 use App\Models\Room;
 use App\Models\RoomAvailabilityBlock;
+use App\Support\BusinessTime;
 use Carbon\CarbonImmutable;
 use Illuminate\Validation\ValidationException;
 
@@ -21,13 +22,20 @@ class RoomAvailabilityService
 
         $lease = Lease::query()->where('room_id', $room->id)->where('status', 'active')
             ->when($exceptLeaseId, fn ($query) => $query->where('id', '!=', $exceptLeaseId))
+            ->whereDate('start_date', '<=', $endDate)
+            ->where(fn ($query) => $query->whereNull('end_date')->orWhereDate('end_date', '>=', $startDate))
             ->first();
         if ($lease) {
-            throw ValidationException::withMessages(['dates' => 'This room remains unavailable until its move-out inspection is completed.']);
+            throw ValidationException::withMessages(['dates' => 'This room is covered by an active lease for the requested dates.']);
         }
 
-        if ($room->status === 'occupied' && ! $exceptLeaseId) {
-            throw ValidationException::withMessages(['dates' => 'This room remains occupied until move-out is completed.']);
+        $draftLease = Lease::query()->where('room_id', $room->id)->where('status', 'draft')
+            ->when($exceptLeaseId, fn ($query) => $query->where('id', '!=', $exceptLeaseId))
+            ->whereDate('start_date', '<=', $endDate)
+            ->where(fn ($query) => $query->whereNull('end_date')->orWhereDate('end_date', '>=', $startDate))
+            ->first();
+        if ($draftLease) {
+            throw ValidationException::withMessages(['dates' => 'This room is reserved while its draft lease is being reviewed.']);
         }
 
         $blocked = RoomAvailabilityBlock::query()->where('room_id', $room->id)
@@ -56,7 +64,7 @@ class RoomAvailabilityService
             throw ValidationException::withMessages(['dates' => 'These dates are currently held by another rental offer.']);
         }
 
-        if (! in_array($room->status, ['available', 'reserved'], true) && ! ($room->status === 'occupied' && $exceptLeaseId)) {
+        if (! in_array($room->status, ['available', 'reserved', 'occupied'], true)) {
             throw ValidationException::withMessages(['dates' => 'This room is not currently available.']);
         }
     }
@@ -65,14 +73,21 @@ class RoomAvailabilityService
     {
         $start = CarbonImmutable::parse($startDate);
         $end = CarbonImmutable::parse($endDate);
+        $today = BusinessTime::date();
         $blocks = $room->availabilityBlocks()
             ->whereDate('start_date', '<=', $endDate)
             ->whereDate('end_date', '>=', $startDate)
             ->get();
-        $leases = Lease::query()->where('room_id', $room->id)->where('status', 'active')
+        $activeLeases = Lease::query()->where('room_id', $room->id)
+            ->where('landlord_id', $room->landlord_id)
+            ->where('status', 'active')
+            ->orderBy('start_date')
+            ->get(['id', 'start_date', 'end_date']);
+        $draftLeases = Lease::query()->where('room_id', $room->id)->where('status', 'draft')
+            ->where('landlord_id', $room->landlord_id)
             ->whereDate('start_date', '<=', $endDate)
             ->where(fn ($query) => $query->whereNull('end_date')->orWhereDate('end_date', '>=', $startDate))
-            ->exists();
+            ->get(['id', 'start_date', 'end_date']);
         $offer = Inquiry::query()->where('room_id', $room->id)
             ->where('status', Inquiry::APPROVED)->where('offer_expires_at', '>', now())
             ->first();
@@ -81,23 +96,57 @@ class RoomAvailabilityService
         for ($day = $start; $day->lte($end); $day = $day->addDay()) {
             $date = $day->toDateString();
             $reason = null;
+            $event = 'available';
+            $available = true;
+            $coveredLease = $activeLeases->first(fn (Lease $lease) => $lease->start_date->toDateString() <= $date
+                && (! $lease->end_date || $lease->end_date->toDateString() >= $date));
+            $coveredDraft = $draftLeases->first(fn (Lease $lease) => $lease->start_date->toDateString() <= $date
+                && (! $lease->end_date || $lease->end_date->toDateString() >= $date));
+            $blockingLease = $activeLeases->first(fn (Lease $lease) => $lease->start_date->toDateString() > $today);
 
             if ($room->status === 'maintenance') {
                 $reason = 'Under maintenance';
-            } elseif ($leases || $room->status === 'occupied') {
-                $reason = 'Move-out inspection required';
+                $event = 'maintenance';
+                $available = false;
+            } elseif ($blockingLease && $date < $blockingLease->start_date->toDateString()) {
+                $reason = 'Room held for an upcoming active lease';
+                $event = 'lease-hold';
+                $available = false;
+            } elseif ($coveredLease) {
+                $event = $date > $today ? 'upcoming' : 'occupied';
+                $reason = $event === 'upcoming' ? 'Upcoming active lease' : 'Covered by active lease';
+                $available = false;
+            } elseif ($coveredDraft) {
+                $reason = 'Reserved while the draft lease is reviewed';
+                $event = 'draft-hold';
+                $available = false;
             } elseif ($offer && (! $offer->desired_start_date || ($date >= $offer->desired_start_date->toDateString() && (! $offer->desired_end_date || $date <= $offer->desired_end_date->toDateString())))) {
                 $reason = 'Held for a rental offer';
+                $event = 'offer-hold';
+                $available = false;
             } else {
                 $block = $blocks->first(fn ($item) => $date >= $item->start_date->toDateString() && $date <= $item->end_date->toDateString());
                 if ($block) {
                     $reason = $block->reason ?: 'Unavailable';
-                } elseif ($room->status !== 'available' && $room->status !== 'reserved') {
+                    $event = 'blocked';
+                    $available = false;
+                } elseif ($room->status !== 'available' && $room->status !== 'reserved' && $room->status !== 'occupied') {
                     $reason = 'Unavailable';
+                    $event = 'unavailable';
+                    $available = false;
                 }
             }
 
-            $days[] = ['date' => $date, 'available' => $reason === null, 'reason' => $reason];
+            $days[] = [
+                'date' => $date,
+                'available' => $available,
+                'occupancy_status' => $coveredLease ? ($date > $today ? 'upcoming' : 'occupied') : 'vacant',
+                'event' => $event,
+                'reason' => $reason,
+                'room_id' => $room->id,
+                'room_number' => $room->room_number,
+                'room_title' => $room->title,
+            ];
         }
 
         return $days;

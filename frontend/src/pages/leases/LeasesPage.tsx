@@ -7,12 +7,14 @@ import { Field } from '../../components/Common/Field';
 import { Modal } from '../../components/Common/Modal';
 import { StatusBadge } from '../../components/Common/StatusBadge';
 import { LoadingState, EmptyState, ErrorState } from '../../components/Common/States';
+import { formatSpaceIdentifier } from '../../utils/roomTerminology';
 
 interface LeasesPageProps {
   announce: (message: string, kind?: 'success' | 'error' | 'warning' | 'info') => void;
+  onNavigate?: (pageId: string, options?: { reviewRoomId?: number }) => void;
 }
 
-export const LeasesPage: React.FC<LeasesPageProps> = ({ announce }) => {
+export const LeasesPage: React.FC<LeasesPageProps> = ({ announce, onNavigate }) => {
   const { user } = useAuth();
   const canManage = user?.role !== 'tenant';
 
@@ -31,14 +33,10 @@ export const LeasesPage: React.FC<LeasesPageProps> = ({ announce }) => {
   const [startDate, setStartDate] = useState(getTodayDateString());
   const [endDate, setEndDate] = useState('');
   const [rentOverride, setRentOverride] = useState('');
-  const [inspectionLease, setInspectionLease] = useState<Lease | null>(null);
-  const [inspectionKind, setInspectionKind] = useState<'move_in' | 'move_out'>('move_in');
-  const [inspectionDate, setInspectionDate] = useState(getTodayDateString());
-  const [inspectionCondition, setInspectionCondition] = useState('');
-  const [inspectionNotes, setInspectionNotes] = useState('');
+  const [endingLease, setEndingLease] = useState<Lease | null>(null);
   const [damageAmount, setDamageAmount] = useState('0');
   const [damageDescription, setDamageDescription] = useState('');
-  const [isInspecting, setIsInspecting] = useState(false);
+  const [isEnding, setIsEnding] = useState(false);
 
   const loadData = useCallback(async () => {
     setLoading(true);
@@ -131,43 +129,62 @@ export const LeasesPage: React.FC<LeasesPageProps> = ({ announce }) => {
     }
   };
 
-  const handleEndLease = async (lease: Lease) => {
-    const tenantName = lease.tenant?.name || 'this tenant';
-    const roomNumber = lease.room?.room_number || 'this room';
-
-    if (!window.confirm(`Start the move-out inspection for ${tenantName} in Room ${roomNumber}? The room will remain occupied until the inspection is saved.`)) {
-      return;
-    }
-    openInspection(lease, 'move_out');
+  const handleEndLease = (lease: Lease) => {
+    setDamageAmount('0');
+    setDamageDescription('');
+    setEndingLease(lease);
   };
 
-  const openInspection = (lease: Lease, kind: 'move_in' | 'move_out') => {
-    setInspectionLease(lease); setInspectionKind(kind); setInspectionDate(getTodayDateString());
-    setInspectionCondition(''); setInspectionNotes(''); setDamageAmount('0'); setDamageDescription('');
-  };
-
-  const saveInspection = async (event: React.FormEvent) => {
+  const saveLeaseEnd = async (event: React.FormEvent) => {
     event.preventDefault();
-    if (!inspectionLease) return;
-    setIsInspecting(true);
+    if (!endingLease) return;
+    setIsEnding(true);
     try {
-      await api(`/leases/${inspectionLease.id}/inspections`, { method: 'POST', body: {
-        kind: inspectionKind, inspection_date: inspectionDate, condition: inspectionCondition,
-        notes: inspectionNotes || null, damages_amount: inspectionKind === 'move_out' ? Number(damageAmount || 0) : 0,
-        damage_description: damageDescription || null,
+      await api(`/leases/${endingLease.id}/end`, { method: 'POST', body: {
+        damages_amount: Number(damageAmount || 0),
+        damage_description: damageDescription.trim() || null,
       } });
-      announce(inspectionKind === 'move_in' ? 'Move-in inspection recorded; room is now occupied.' : 'Move-out completed; the room is available and any damage charge was added to billing.');
-      setInspectionLease(null); await loadData();
-    } catch (err: any) { announce(err.message || 'Could not save the inspection.', 'error'); }
-    finally { setIsInspecting(false); }
+      announce('Lease ended and the room availability was updated. Any reported damage was added to billing.');
+      setEndingLease(null);
+      await loadData();
+    } catch (err: any) {
+      announce(err.message || 'Could not end the lease.', 'error');
+    } finally {
+      setIsEnding(false);
+    }
   };
 
   const acceptAgreement = async (lease: Lease) => {
-    if (!window.confirm(`Review the lease for Room ${lease.room?.room_number}: ${formatMoney(lease.monthly_rent)}/month, ${lease.start_date} to ${lease.end_date || 'open-ended'}. Accept these terms?`)) return;
+    if (!window.confirm(`Review the lease for ${lease.room?.room_number ? formatSpaceIdentifier(lease.room.room_number) : 'this rental space'}: ${formatMoney(lease.monthly_rent)}/month, ${lease.start_date} to ${lease.end_date || 'open-ended'}. Accepting activates the lease without another landlord approval. ${lease.start_date > getTodayDateString() ? 'The room will remain reserved until the lease start date.' : 'The room will be marked occupied.'}`)) return;
     try {
       await api(`/leases/${lease.id}/agreement/accept`, { method: 'POST', body: { agreement_accepted: true } });
-      announce('Lease agreement accepted. Your landlord can now record the move-in inspection.'); await loadData();
+      announce(lease.status === 'draft' ? lease.start_date > getTodayDateString() ? 'Lease accepted and activated. The room is reserved until its start date.' : 'Lease accepted and activated. No further landlord activation is needed.' : 'Lease agreement accepted.'); await loadData();
     } catch (err: any) { announce(err.message || 'Could not accept the lease agreement.', 'error'); }
+  };
+
+  const declineLease = async (lease: Lease) => {
+    if (!lease.inquiry_id || !window.confirm('Decline this lease offer? The draft lease will be closed and the room released for other requests.')) return;
+    try {
+      await api(`/inquiries/${lease.inquiry_id}/decline`, { method: 'POST' });
+      announce('Lease offer declined.');
+      await loadData();
+    } catch (err: any) { announce(err.message || 'Could not decline the lease offer.', 'error'); }
+  };
+
+  const sendDraftForAcceptance = async (lease: Lease) => {
+    if (!window.confirm(`Send the completed draft for ${lease.room?.room_number ? formatSpaceIdentifier(lease.room.room_number) : 'this rental space'} to ${lease.tenant?.name || 'the tenant'} for review?`)) return;
+    try {
+      await api(`/leases/${lease.id}/send-for-acceptance`, { method: 'POST' });
+      announce('Draft sent to the tenant for lease agreement review.'); await loadData();
+    } catch (err: any) { announce(err.message || 'Could not send the draft lease.', 'error'); }
+  };
+
+  const activateDraft = async (lease: Lease) => {
+    if (!window.confirm(`Complete the legacy activation for ${lease.tenant?.name || 'this tenant'} in ${lease.room?.room_number ? formatSpaceIdentifier(lease.room.room_number) : 'this rental space'}?`)) return;
+    try {
+      await api(`/leases/${lease.id}/activate`, { method: 'POST' });
+      announce('Lease activated. Room availability now reflects its start date.'); await loadData();
+    } catch (err: any) { announce(err.message || 'Could not activate the lease.', 'error'); }
   };
 
   const downloadAgreement = async (lease: Lease) => {
@@ -180,8 +197,9 @@ export const LeasesPage: React.FC<LeasesPageProps> = ({ announce }) => {
   };
 
   const availableRooms = rooms.filter((r) => r.status === 'available');
+  const draftLeases = leases.filter((l) => l.status === 'draft');
   const activeLeases = leases.filter((l) => l.status === 'active');
-  const pastLeases = leases.filter((l) => l.status !== 'active');
+  const pastLeases = leases.filter((l) => l.status !== 'active' && l.status !== 'draft');
 
   return (
     <div className="leases-page">
@@ -221,7 +239,7 @@ export const LeasesPage: React.FC<LeasesPageProps> = ({ announce }) => {
                   <thead>
                     <tr>
                       <th>Tenant</th>
-                      <th>Room</th>
+                      <th>Rental space</th>
                       <th>Monthly Rent</th>
                       <th>Start Date</th>
                       <th>End Date</th>
@@ -230,14 +248,14 @@ export const LeasesPage: React.FC<LeasesPageProps> = ({ announce }) => {
                     </tr>
                   </thead>
                   <tbody>
-                    {activeLeases.map((lease) => (
-                      <tr key={lease.id}>
+                    {activeLeases.map((lease) => {
+                      return <tr key={lease.id}>
                         <td>
                           <strong>{lease.tenant?.name || 'Tenant'}</strong>
                           <small className="cell-sub">{lease.tenant?.email}</small>
                         </td>
                         <td>
-                          Room {lease.room?.room_number}
+                          {lease.room?.room_number ? formatSpaceIdentifier(lease.room.room_number) : 'Room'}
                           <small className="cell-sub">{lease.room?.title}</small>
                         </td>
                         <td>
@@ -247,33 +265,57 @@ export const LeasesPage: React.FC<LeasesPageProps> = ({ announce }) => {
                         <td>{lease.start_date}</td>
                         <td>{lease.end_date || <span className="muted">Ongoing</span>}</td>
                         <td>
-                          <StatusBadge status={lease.status} />
-                          <small className="cell-sub">Agreement: {lease.agreement_status || 'legacy'}{lease.inspections?.some((row) => row.kind === 'move_in') ? ' · Move-in complete' : ' · Move-in pending'}</small>
-                          {Boolean(lease.inspections?.length) && <details className="lease-inspection-details"><summary>Inspection records ({lease.inspections!.length})</summary>{lease.inspections!.map((inspection) => <div key={inspection.id}><strong>{inspection.kind === 'move_in' ? 'Move-in' : 'Move-out'} · {inspection.inspection_date}</strong><p>{inspection.condition}</p>{inspection.notes && <p>{inspection.notes}</p>}{Number(inspection.damages_amount) > 0 && <p>Damage charge: {formatMoney(inspection.damages_amount)} — {inspection.damage_description}</p>}</div>)}</details>}
+                          <StatusBadge status={lease.status === 'active' && lease.start_date > getTodayDateString() ? 'Scheduled' : lease.status} />
                         </td>
                         {canManage && (
                           <td>
                             <div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
-                              <button
+                              {lease.status === 'draft' && lease.agreement_status !== 'accepted' && <button
                                 type="button"
                                 className="button secondary sm"
                                 onClick={() => openEditModal(lease)}
                               >
                                 Edit
-                              </button>
-                              {lease.agreement_status === 'accepted' && !lease.inspections?.some((row) => row.kind === 'move_in') && <button type="button" className="button secondary sm" onClick={() => openInspection(lease, 'move_in')}>Record Move-in</button>}
-                              {(lease.inspections?.some((row) => row.kind === 'move_in') || lease.agreement_status === 'legacy') && !lease.inspections?.some((row) => row.kind === 'move_out') && <button type="button" className="button danger-outline sm" onClick={() => handleEndLease(lease)}>Move-out</button>}
+                              </button>}
+                              {(lease.agreement_status === 'accepted' || lease.agreement_status === 'legacy') && lease.start_date <= getTodayDateString() && <button type="button" className="button danger-outline sm" onClick={() => handleEndLease(lease)}>End Lease</button>}
                               <button type="button" className="button secondary sm" onClick={() => void downloadAgreement(lease)}>Lease PDF</button>
                             </div>
                           </td>
                         )}
                         {!canManage && <td><div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}><button type="button" className="button secondary sm" onClick={() => void downloadAgreement(lease)}>Download lease PDF</button>{lease.agreement_status === 'pending' && <button type="button" className="button primary sm" onClick={() => void acceptAgreement(lease)}>Review &amp; Accept</button>}</div></td>}
-                      </tr>
-                    ))}
+                      </tr>;
+                    })}
                   </tbody>
                 </table>
               </div>
             )}
+          </Panel>
+
+          <Panel
+            title={`Draft Leases (${draftLeases.length})`}
+            description={canManage ? 'Review or correct unaccepted terms. New approvals are sent to the tenant automatically, and tenant acceptance activates the lease.' : 'Review the rent, dates, and lease document. Accepting activates the lease without another landlord approval.'}
+            className="spaced-panel"
+          >
+            {draftLeases.length === 0 ? <EmptyState message="No draft leases need review." /> : <div className="table-scroll">
+              <table>
+                <thead><tr>{canManage && <th>Tenant</th>}<th>Rental space</th><th>Monthly Rent</th><th>Lease Dates</th><th>Next Step</th><th>Actions</th></tr></thead>
+                <tbody>{draftLeases.map((lease) => <tr key={lease.id}>
+                  {canManage && <td><strong>{lease.tenant?.name || 'Tenant'}</strong><small className="cell-sub">{lease.tenant?.email}</small></td>}
+                  <td>{lease.room?.room_number ? formatSpaceIdentifier(lease.room.room_number) : 'Room'}<small className="cell-sub">{lease.room?.title}</small></td>
+                  <td>{formatMoney(lease.monthly_rent)}</td>
+                  <td>{lease.start_date}<small className="cell-sub">to {lease.end_date || 'Open-ended'}</small></td>
+                  <td>{lease.agreement_status === 'draft' ? (canManage ? 'Landlord review' : 'Waiting for landlord review') : lease.agreement_status === 'pending' ? (canManage ? 'Waiting for tenant acceptance' : 'Ready for your review') : lease.agreement_status === 'accepted' ? (canManage ? 'Tenant accepted · Ready to activate' : 'Accepted · Waiting for landlord activation') : lease.agreement_status}</td>
+                  <td><div className="lease-actions">
+                    {(canManage || lease.agreement_status !== 'draft') && <button type="button" className="button secondary sm" onClick={() => void downloadAgreement(lease)}>Lease PDF</button>}
+                    {canManage && lease.agreement_status !== 'accepted' && <button type="button" className="button secondary sm" onClick={() => openEditModal(lease)}>Edit Draft</button>}
+                    {user?.role === 'landlord' && lease.agreement_status === 'draft' && <button type="button" className="button primary sm" onClick={() => void sendDraftForAcceptance(lease)}>Send to Tenant</button>}
+                    {!canManage && lease.agreement_status === 'pending' && <button type="button" className="button primary sm" onClick={() => void acceptAgreement(lease)}>Review &amp; Accept</button>}
+                    {!canManage && lease.agreement_status === 'pending' && lease.inquiry_id && <button type="button" className="button secondary sm" onClick={() => void declineLease(lease)}>Decline Lease</button>}
+                    {user?.role === 'landlord' && lease.agreement_status === 'accepted' && <button type="button" className="button secondary sm" onClick={() => void activateDraft(lease)}>Complete Legacy Activation</button>}
+                  </div></td>
+                </tr>)}</tbody>
+              </table>
+            </div>}
           </Panel>
 
           <Panel
@@ -289,11 +331,12 @@ export const LeasesPage: React.FC<LeasesPageProps> = ({ announce }) => {
                   <thead>
                     <tr>
                       <th>Tenant</th>
-                      <th>Room</th>
+                      <th>Rental space</th>
                       <th>Monthly Rent</th>
                       <th>Start Date</th>
                       <th>End Date</th>
                       <th>Status</th>
+                      {!canManage && <th>Review</th>}
                     </tr>
                   </thead>
                   <tbody>
@@ -304,7 +347,7 @@ export const LeasesPage: React.FC<LeasesPageProps> = ({ announce }) => {
                           <small className="cell-sub">{lease.tenant?.email}</small>
                         </td>
                         <td>
-                          Room {lease.room?.room_number} · {lease.room?.title}
+                          {lease.room?.room_number ? formatSpaceIdentifier(lease.room.room_number) : 'Room'} · {lease.room?.title}
                         </td>
                         <td>{formatMoney(lease.monthly_rent)}</td>
                         <td>{lease.start_date}</td>
@@ -312,6 +355,7 @@ export const LeasesPage: React.FC<LeasesPageProps> = ({ announce }) => {
                         <td>
                           <StatusBadge status={lease.status} />
                         </td>
+                        {!canManage && <td>{lease.status === 'ended' && <button type="button" className="button secondary sm" onClick={() => onNavigate?.('rooms', { reviewRoomId: lease.room_id })}>Review listing</button>}</td>}
                       </tr>
                     ))}
                   </tbody>
@@ -326,7 +370,7 @@ export const LeasesPage: React.FC<LeasesPageProps> = ({ announce }) => {
       <Modal
         isOpen={isModalOpen}
         onClose={() => setIsModalOpen(false)}
-        title={editingLease ? `Edit Lease — Room ${editingLease.room?.room_number}` : 'Record New Lease'}
+        title={editingLease ? `Edit Lease — ${editingLease.room?.room_number ? formatSpaceIdentifier(editingLease.room.room_number) : 'Rental space'}` : 'Record New Lease'}
         maxWidth="600px"
       >
         <form className="form-grid" onSubmit={handleSaveLease}>
@@ -343,7 +387,7 @@ export const LeasesPage: React.FC<LeasesPageProps> = ({ announce }) => {
               <Field label="Room">
                 <input
                   type="text"
-                  value={`Room ${editingLease.room?.room_number} · ${editingLease.room?.title}`}
+                  value={`${editingLease.room?.room_number ? formatSpaceIdentifier(editingLease.room.room_number) : 'Room'} · ${editingLease.room?.title}`}
                   disabled
                 />
               </Field>
@@ -384,7 +428,7 @@ export const LeasesPage: React.FC<LeasesPageProps> = ({ announce }) => {
                   </option>
                   {availableRooms.map((r) => (
                     <option key={r.id} value={r.id}>
-                      Room {r.room_number} · {r.title} ({formatMoney(r.price)}/mo)
+                      {r.room_number ? formatSpaceIdentifier(r.room_number) : 'Room'} · {r.title} ({formatMoney(r.price)}/mo)
                     </option>
                   ))}
                 </select>
@@ -447,14 +491,13 @@ export const LeasesPage: React.FC<LeasesPageProps> = ({ announce }) => {
           )}
         </form>
       </Modal>
-      <Modal isOpen={Boolean(inspectionLease)} onClose={() => { if (!isInspecting) setInspectionLease(null); }} title={inspectionKind === 'move_in' ? 'Move-in inspection' : 'Move-out inspection'} maxWidth="620px">
-        {inspectionLease && <form className="form-grid" onSubmit={saveInspection}>
-          <p className="muted">Room {inspectionLease.room?.room_number} · {inspectionLease.tenant?.name}. The room is not released until the move-out inspection is saved.</p>
-          <Field label="Inspection date" required><input type="date" value={inspectionDate} onChange={(e) => setInspectionDate(e.target.value)} required /></Field>
-          <Field label="Room condition" required><textarea rows={4} value={inspectionCondition} onChange={(e) => setInspectionCondition(e.target.value)} placeholder="Describe the room condition in detail" required /></Field>
-          <Field label="Inspection notes"><textarea rows={3} value={inspectionNotes} onChange={(e) => setInspectionNotes(e.target.value)} placeholder="Optional inspection notes" /></Field>
-          {inspectionKind === 'move_out' && <><Field label="Damage charge (PHP)"><input type="number" min="0" step="0.01" value={damageAmount} onChange={(e) => setDamageAmount(e.target.value)} /></Field><Field label="Damage description"><input value={damageDescription} onChange={(e) => setDamageDescription(e.target.value)} maxLength={180} placeholder="Optional" /></Field></>}
-          <div className="form-actions"><button type="submit" className="button primary" disabled={isInspecting || !inspectionCondition.trim()}>{isInspecting ? 'Saving…' : 'Complete inspection'}</button><button type="button" className="button secondary" onClick={() => setInspectionLease(null)}>Cancel</button></div>
+      <Modal isOpen={Boolean(endingLease)} onClose={() => { if (!isEnding) setEndingLease(null); }} title="End Lease" maxWidth="620px">
+        {endingLease && <form className="form-grid" onSubmit={saveLeaseEnd}>
+          <p className="muted">End the rental for {endingLease.tenant?.name || 'this tenant'} in {endingLease.room?.title || (endingLease.room?.room_number ? formatSpaceIdentifier(endingLease.room.room_number) : 'this room')}? This action releases the room and records today as the end date if the contract has not already ended.</p>
+          <Field label="Damage charge (PHP)"><input type="number" min="0" step="0.01" value={damageAmount} onChange={(e) => setDamageAmount(e.target.value)} /></Field>
+          <Field label="Damage description"><input value={damageDescription} onChange={(e) => setDamageDescription(e.target.value)} maxLength={180} placeholder="Optional room damage details" /></Field>
+          <p className="muted">Any optional damage charge is added to the tenant?s billing record. Maintenance requests remain available separately.</p>
+          <div className="form-actions"><button type="submit" className="button danger-outline" disabled={isEnding}>{isEnding ? 'Ending?' : 'Confirm End Lease'}</button><button type="button" className="button secondary" onClick={() => setEndingLease(null)} disabled={isEnding}>Cancel</button></div>
         </form>}
       </Modal>
     </div>

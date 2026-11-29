@@ -6,6 +6,7 @@ use App\Http\Controllers\Controller;
 use App\Models\Inquiry;
 use App\Models\Invoice;
 use App\Models\Lease;
+use App\Models\Payment;
 use App\Models\Role;
 use App\Models\Room;
 use App\Models\User;
@@ -28,9 +29,9 @@ class DashboardController extends Controller
             ->when(! $isAdmin, fn ($query) => $query->whereHas('lease', fn ($leasesQuery) => $leasesQuery->where('landlord_id', $user->id)));
 
         $totalRooms = (clone $rooms)->count();
-        $occupied = (clone $rooms)->where('status', 'occupied')->count();
-        $available = (clone $rooms)->where('status', 'available')->count();
-        $reserved = (clone $rooms)->where('status', 'reserved')->count();
+        $occupied = (clone $rooms)->whereHas('currentLeases')->count();
+        $available = (clone $rooms)->whereDoesntHave('currentLeases')->where('status', 'available')->count();
+        $reserved = (clone $rooms)->whereDoesntHave('currentLeases')->where('status', 'reserved')->count();
         $maintenance = (clone $rooms)->where('status', 'maintenance')->count();
         $occupancy = $totalRooms > 0 ? round(($occupied / $totalRooms) * 100) : 0;
         $pendingInquiries = (clone $inquiries)->where('status', Inquiry::PENDING)->count();
@@ -83,10 +84,12 @@ class DashboardController extends Controller
 
         // Total rooms and status breakdown
         $totalRooms = Room::count();
-        $roomsByStatus = Room::selectRaw('status, count(*) as count')
-            ->groupBy('status')
-            ->pluck('count', 'status')
-            ->toArray();
+        $roomsByStatus = [
+            'occupied' => Room::whereHas('currentLeases')->count(),
+            'available' => Room::whereDoesntHave('currentLeases')->where('status', 'available')->count(),
+            'reserved' => Room::whereDoesntHave('currentLeases')->where('status', 'reserved')->count(),
+            'maintenance' => Room::where('status', 'maintenance')->count(),
+        ];
 
         $roomsByType = Room::selectRaw('type, count(*) as count')
             ->groupBy('type')
@@ -106,7 +109,13 @@ class DashboardController extends Controller
         // Financial metrics
         $invoicesThisMonth = Invoice::where('billing_period', $period)->get();
         $totalBilledThisMonth = $invoicesThisMonth->sum('total_amount_due');
-        $totalCollectedThisMonth = $invoicesThisMonth->sum('amount_paid');
+        $monthStartUtc = BusinessTime::today()->startOfMonth()->utc();
+        $nextMonthStartUtc = BusinessTime::today()->startOfMonth()->addMonth()->utc();
+        $successfulPayments = Payment::query()->where('transaction_status', 'succeeded')->whereNotNull('paid_at');
+        $monthlySuccessfulPayments = (clone $successfulPayments)->where('paid_at', '>=', $monthStartUtc)->where('paid_at', '<', $nextMonthStartUtc);
+        $totalCollectedThisMonth = (clone $monthlySuccessfulPayments)->sum('amount');
+        $monthlyPaymentsCount = (clone $monthlySuccessfulPayments)->count();
+        $outstandingBalance = Invoice::query()->sum(\Illuminate\Support\Facades\DB::raw('CASE WHEN total_amount_due > amount_paid THEN total_amount_due - amount_paid ELSE 0 END'));
         $overdueInvoices = Invoice::where(function ($q) {
             $q->where('status', Invoice::OVERDUE)->orWhere(function ($sub) {
                 $sub->where('status', Invoice::UNPAID)->where('due_date', '<', BusinessTime::date());
@@ -170,6 +179,14 @@ class DashboardController extends Controller
             'finance' => [
                 'monthly_billed' => number_format((float) $totalBilledThisMonth, 2, '.', ''),
                 'monthly_collected' => number_format((float) $totalCollectedThisMonth, 2, '.', ''),
+                'monthly_payments_count' => $monthlyPaymentsCount,
+                'payments_recorded' => Payment::count(),
+                'successful_payments_count' => (clone $successfulPayments)->count(),
+                'total_collected' => number_format((float) (clone $successfulPayments)->sum('amount'), 2, '.', ''),
+                'outstanding_balance' => number_format((float) $outstandingBalance, 2, '.', ''),
+                'invoices_generated' => Invoice::count(),
+                'total_invoiced' => number_format((float) Invoice::sum('total_amount_due'), 2, '.', ''),
+                'monthly_invoices_generated' => $invoicesThisMonth->count(),
                 'overdue_count' => $overdueInvoices->count(),
                 'overdue_amount' => number_format((float) $totalOverdueAmount, 2, '.', ''),
             ],

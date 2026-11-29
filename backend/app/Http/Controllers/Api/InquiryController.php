@@ -23,7 +23,7 @@ class InquiryController extends Controller
     public function index(Request $request)
     {
         $user = $request->user();
-        $query = Inquiry::query()->with(['room.images', 'room.landlord.role', 'tenant.role']);
+        $query = Inquiry::query()->with(['room.images', 'room.landlord.role', 'tenant.role', 'lease']);
 
         if ($user->isTenant()) {
             $query->where('tenant_id', $user->id);
@@ -115,16 +115,27 @@ class InquiryController extends Controller
     public function approve(Request $request, Inquiry $inquiry, InquiryApprovalService $service)
     {
         $this->authorize('approve', $inquiry);
+        $terms = $request->validate([
+            'monthly_rent' => ['required', 'numeric', 'min:0.01', 'max:99999999.99'],
+            'start_date' => ['required', 'date_format:Y-m-d'],
+            'end_date' => ['nullable', 'date_format:Y-m-d', 'after:start_date'],
+        ]);
 
         try {
-            $inquiry = $service->approve($inquiry, $request->validate([
-                'reason' => ['nullable', 'string', 'max:2000'],
-            ])['reason'] ?? null);
+            $result = $service->approve($inquiry, $terms);
         } catch (ConflictHttpException $e) {
             return response()->json(['message' => $e->getMessage(), 'code' => 'room_taken'], 409);
         }
 
-        return response()->json(['message' => 'Rental offer sent. The tenant has 24 hours to respond.', 'inquiry' => new InquiryResource($inquiry->load(['room.images', 'tenant.role']))]);
+        $preparedLease = $result['lease']?->load(['room.images', 'room.landlord', 'tenant.role', 'landlord.role', 'charges']);
+
+        return response()->json([
+            'message' => $result['created']
+                ? 'Lease prepared and sent to the tenant for review.'
+                : ($preparedLease ? 'This request already has a lease awaiting the tenant.' : 'This request already has an offer in progress.'),
+            'inquiry' => new InquiryResource($result['inquiry']->load(['room.images', 'tenant.role', 'lease'])),
+            'lease' => $preparedLease ? new LeaseResource($preparedLease) : null,
+        ]);
     }
 
     public function reject(Request $request, Inquiry $inquiry, InquiryApprovalService $service)
@@ -140,13 +151,15 @@ class InquiryController extends Controller
     {
         abort_unless($request->user()->isTenant() && $inquiry->tenant_id === $request->user()->id, 404);
         try {
-            $lease = $service->accept($inquiry, $request->ip());
+            $lease = $service->accept($inquiry);
         } catch (ConflictHttpException $e) {
             return response()->json(['message' => $e->getMessage(), 'code' => 'offer_unavailable'], 409);
         }
 
         return response()->json([
-            'message' => 'Rental offer and digital lease agreement accepted. Complete the move-in inspection with your landlord.',
+            'message' => $lease->agreement_status === 'pending'
+                ? 'Your lease is ready to review in My Rental.'
+                : 'Rental offer accepted. Your landlord will review and complete the draft lease before it is sent to you.',
             'lease' => new LeaseResource($lease),
             'inquiry' => new InquiryResource($inquiry->fresh(['room.images', 'tenant.role'])),
         ]);

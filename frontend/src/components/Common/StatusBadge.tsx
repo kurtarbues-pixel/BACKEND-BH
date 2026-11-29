@@ -8,11 +8,11 @@ interface StatusBadgeProps {
 
 export const StatusBadge: React.FC<StatusBadgeProps> = ({ status, size = 'md' }) => {
   const normalized = status.toLowerCase().replace(/\s+/g, '-');
-  const iconName = ['paid', 'succeeded', 'approved', 'available', 'active', 'converted'].includes(normalized)
+  const iconName = ['paid', 'succeeded', 'approved', 'published', 'available', 'vacant', 'active', 'converted'].includes(normalized)
     ? 'check'
-    : ['pending', 'processing', 'partial', 'reserved'].includes(normalized)
+    : ['pending', 'processing', 'partial', 'reserved', 'draft'].includes(normalized)
       ? 'hourglass'
-      : ['overdue', 'rejected', 'failed', 'void', 'voided', 'maintenance', 'ended', 'terminated'].includes(normalized)
+      : ['overdue', 'rejected', 'hidden', 'failed', 'void', 'voided', 'maintenance', 'ended', 'terminated'].includes(normalized)
         ? 'x-circle'
         : undefined;
   return (

@@ -3,6 +3,7 @@
 namespace Tests\Feature;
 
 use App\Models\Room;
+use App\Models\Lease;
 use App\Models\User;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Laravel\Sanctum\Sanctum;
@@ -66,6 +67,51 @@ class RoomDetailsTest extends TestCase
         Sanctum::actingAs($owner);
 
         $this->getJson("/api/rooms/{$ownRoom->id}")->assertOk()->assertJsonPath('data.id', $ownRoom->id);
+        $this->getJson("/api/rooms/{$otherRoom->id}")->assertForbidden();
+    }
+
+    public function test_landlord_room_details_show_only_active_lease_occupants_and_minimal_tenant_data(): void
+    {
+        $landlord = User::factory()->landlord()->create();
+        $otherLandlord = User::factory()->landlord()->create();
+        $tenant = User::factory()->tenant()->create(['phone' => '09171234567']);
+        $otherTenant = User::factory()->tenant()->create();
+        $occupiedRoom = Room::factory()->create(['landlord_id' => $landlord->id, 'status' => 'occupied']);
+        $vacantRoom = Room::factory()->create(['landlord_id' => $landlord->id, 'status' => 'available']);
+        $otherRoom = Room::factory()->create(['landlord_id' => $otherLandlord->id, 'status' => 'occupied']);
+
+        $activeLease = Lease::create([
+            'room_id' => $occupiedRoom->id, 'tenant_id' => $tenant->id, 'landlord_id' => $landlord->id,
+            'start_date' => '2026-01-01', 'end_date' => '2026-12-31', 'monthly_rent' => 4800,
+            'status' => 'active', 'active_room_id' => $occupiedRoom->id,
+        ]);
+        Lease::create([
+            'room_id' => $vacantRoom->id, 'tenant_id' => $otherTenant->id, 'landlord_id' => $landlord->id,
+            'start_date' => '2025-01-01', 'end_date' => '2025-12-31', 'monthly_rent' => 4200,
+            'status' => 'ended', 'active_room_id' => null,
+        ]);
+        Lease::create([
+            'room_id' => $otherRoom->id, 'tenant_id' => $otherTenant->id, 'landlord_id' => $otherLandlord->id,
+            'start_date' => '2026-01-01', 'end_date' => null, 'monthly_rent' => 5000,
+            'status' => 'active', 'active_room_id' => $otherRoom->id,
+        ]);
+
+        Sanctum::actingAs($landlord);
+
+        $this->getJson("/api/rooms/{$occupiedRoom->id}")
+            ->assertOk()
+            ->assertJsonPath('data.active_lease.id', $activeLease->id)
+            ->assertJsonPath('data.active_lease.status', 'active')
+            ->assertJsonPath('data.active_lease.start_date', '2026-01-01')
+            ->assertJsonPath('data.active_lease.end_date', '2026-12-31')
+            ->assertJsonPath('data.active_lease.tenant.name', $tenant->name)
+            ->assertJsonMissingPath('data.active_lease.tenant.email')
+            ->assertJsonMissingPath('data.active_lease.tenant.phone');
+
+        $this->getJson("/api/rooms/{$vacantRoom->id}")
+            ->assertOk()
+            ->assertJsonPath('data.active_lease', null);
+
         $this->getJson("/api/rooms/{$otherRoom->id}")->assertForbidden();
     }
 }

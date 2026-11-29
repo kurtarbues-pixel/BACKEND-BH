@@ -1,12 +1,13 @@
 import React, { useEffect, useState } from 'react';
 import { useAuth } from '../../context/AuthContext';
-import { formatMoney, api } from '../../api/client';
+import { formatMoney, api, getTodayDateString } from '../../api/client';
 import { Room, Lease, Invoice, Inquiry } from '../../types';
 import { StatusBadge } from '../../components/Common/StatusBadge';
 import { formatBusinessDate, formatBusinessDateTime } from '../../utils/date';
 import { Modal } from '../../components/Common/Modal';
 import { Field } from '../../components/Common/Field';
 import { BootstrapIcon } from '../../components/Common/BootstrapIcon';
+import { formatSpaceIdentifier } from '../../utils/roomTerminology';
 
 interface TenantDashboardProps {
   rooms: Room[];
@@ -53,6 +54,7 @@ export const TenantDashboard: React.FC<TenantDashboardProps> = ({
   // Active Lease if already renting
   const activeLease = leases.find((l) => l.status === 'active');
   const hasActiveLease = Boolean(activeLease);
+  const leaseStartsLater = Boolean(activeLease && activeLease.start_date > getTodayDateString());
   useEffect(() => { setActiveTab(activeLease ? 'resident' : 'overview'); }, [activeLease?.id]);
 
   useEffect(() => {
@@ -69,7 +71,7 @@ export const TenantDashboard: React.FC<TenantDashboardProps> = ({
 
   // Check if tenant has an approved 24-hour room offer
   const activeOffer = inquiries.find(
-    (inq) => inq.status === 'approved' && inq.offer_expires_at && new Date(inq.offer_expires_at) > new Date()
+    (inq) => inq.status === 'approved' && !inq.lease_id && inq.offer_expires_at && new Date(inq.offer_expires_at) > new Date()
   );
 
   // Filter available rooms for PropertyPro browsing
@@ -128,13 +130,13 @@ export const TenantDashboard: React.FC<TenantDashboardProps> = ({
 
   // Handle Accept 24-Hour Offer
   const handleAcceptOffer = async (inquiry: Inquiry) => {
-    if (!window.confirm(`Accept room offer for Room ${inquiry.room?.room_number}? This will confirm your lease and place you as tenant.`)) {
+    if (!window.confirm(`Accept the rental offer for ${inquiry.room?.room_number ? formatSpaceIdentifier(inquiry.room.room_number) : 'this room'}? This will confirm your lease and place you as tenant.`)) {
       return;
     }
     setActionLoadingId(inquiry.id);
     try {
       await api(`/inquiries/${inquiry.id}/accept`, { method: 'POST' });
-      announce?.('Room offer accepted. Please review and accept your digital lease agreement in My Lease.', 'success');
+      announce?.('Rental offer accepted. Your landlord will review and complete the draft lease before sending it to you.', 'success');
       onRefresh();
     } catch (err: any) {
       announce?.(err.message || 'Could not accept room offer.', 'error');
@@ -145,7 +147,7 @@ export const TenantDashboard: React.FC<TenantDashboardProps> = ({
 
   // Handle Decline Offer
   const handleDeclineOffer = async (inquiry: Inquiry) => {
-    if (!window.confirm(`Are you sure you want to decline this offer for Room ${inquiry.room?.room_number}? The room hold will be released.`)) {
+    if (!window.confirm(`Are you sure you want to decline this offer for ${inquiry.room?.room_number ? formatSpaceIdentifier(inquiry.room.room_number) : 'this room'}? The rental space hold will be released.`)) {
       return;
     }
     setActionLoadingId(inquiry.id);
@@ -172,7 +174,7 @@ export const TenantDashboard: React.FC<TenantDashboardProps> = ({
         method: 'POST',
         body: { message: inquiryMessage },
       });
-      announce?.(`Inquiry for Room ${selectedRoomForInquiry.room_number} submitted successfully!`, 'success');
+      announce?.(`Rental request for ${formatSpaceIdentifier(selectedRoomForInquiry.room_number) || selectedRoomForInquiry.title} submitted successfully!`, 'success');
       setSelectedRoomForInquiry(null);
       setInquiryMessage('');
       onRefresh();
@@ -197,7 +199,7 @@ export const TenantDashboard: React.FC<TenantDashboardProps> = ({
               </span>
             </div>
             <p className="offer-desc">
-              The landlord has approved your request for <strong>Room {activeOffer.room?.room_number}</strong> ({activeOffer.room?.title}) at <strong>{formatMoney(activeOffer.room?.price)}/month</strong>.
+              The landlord has approved your request for <strong>{activeOffer.room?.room_number ? formatSpaceIdentifier(activeOffer.room.room_number) : 'this room'}</strong> ({activeOffer.room?.title}) at <strong>{formatMoney(activeOffer.room?.price)}/month</strong>.
               The room is temporarily held exclusively for you. Please accept or decline before the hold expires.
             </p>
             <div className="offer-actions-row">
@@ -228,7 +230,9 @@ export const TenantDashboard: React.FC<TenantDashboardProps> = ({
           <h2 className="landlord-title">Tenant Dashboard</h2>
           <p className="landlord-subtitle">
             {hasActiveLease
-              ? `Welcome back, ${user?.name}! Manage your room tenancy, monthly bills, or browse rooms.`
+              ? leaseStartsLater
+                ? `Your rental is scheduled to begin ${formatBusinessDate(activeLease?.start_date)}. Review your lease details and upcoming billing here.`
+                : `Welcome back, ${user?.name}! Manage your room tenancy, monthly bills, or browse rooms.`
               : `Welcome, ${user?.name}! Browse boarding house rooms and track your rental applications.`}
           </p>
         </div>
@@ -245,7 +249,8 @@ export const TenantDashboard: React.FC<TenantDashboardProps> = ({
           )}
           <button
             type="button"
-            className={`button ${activeTab === 'favorites' ? 'primary' : 'secondary'}`}
+            className="button secondary favorites-tab-button"
+            aria-pressed={activeTab === 'favorites'}
             onClick={() => { setActiveTab('favorites'); void loadFavorites(); }}
           >
             <BootstrapIcon name="heart" /> Favorites ({favorites.length})
@@ -265,7 +270,7 @@ export const TenantDashboard: React.FC<TenantDashboardProps> = ({
                 <span className="pp-stat-label">Assigned Unit</span>
                 <BootstrapIcon name="house" className="pp-stat-icon" />
               </div>
-              <h3 className="pp-stat-val">Room {activeLease.room?.room_number}</h3>
+              <h3 className="pp-stat-val">{activeLease.room?.room_number ? formatSpaceIdentifier(activeLease.room.room_number) : 'Rental space'}</h3>
               <span className="pp-stat-sub">{activeLease.room?.type || 'Standard Room'}</span>
             </div>
 
@@ -329,7 +334,7 @@ export const TenantDashboard: React.FC<TenantDashboardProps> = ({
                   </div>}
                 </>;
               })()}
-              <span className="hero-status-pill occupied">My Current Room</span>
+              <span className={`hero-status-pill ${leaseStartsLater ? 'upcoming' : 'occupied'}`}>{leaseStartsLater ? `Scheduled · ${formatBusinessDate(activeLease?.start_date)}` : 'My Current Room'}</span>
             </div>
             <div className="hero-room-details">
               <div className="hero-badge-row">
@@ -340,7 +345,7 @@ export const TenantDashboard: React.FC<TenantDashboardProps> = ({
               </div>
 
               <h3 className="hero-room-title">
-                Room {activeLease.room?.room_number} — {activeLease.room?.title}
+                {activeLease.room?.room_number ? formatSpaceIdentifier(activeLease.room.room_number) : 'Room'} — {activeLease.room?.title}
               </h3>
 
               <p className="hero-location-text">
@@ -584,8 +589,8 @@ export const TenantDashboard: React.FC<TenantDashboardProps> = ({
           {/* Main Two-Column Layout (2/3 Main Column + 1/3 Side Column) matching Image 2 */}
           <div className={`rumaya-layout-grid ${activeTab === 'favorites' ? '' : 'tenant-dashboard-overview-grid'}`}>
             {/* Left Column (2/3): Daftar Properti Kos (Clean Row Listings) */}
-            {activeTab === 'favorites' && <div className="rumaya-main-col">
-              <div className="rumaya-panel">
+      {activeTab === 'favorites' && <div className="rumaya-main-col tenant-favorites-main-col">
+              <div className="rumaya-panel tenant-favorites-panel">
                 <div className="rumaya-panel-header">
                   <div>
                     <h3 className="rumaya-panel-title">
@@ -606,7 +611,7 @@ export const TenantDashboard: React.FC<TenantDashboardProps> = ({
                     <BootstrapIcon name="search" className="search-icon" />
                     <input
                       type="text"
-                      placeholder="Search by room title, room #, or location…"
+                      placeholder="Search by listing title, unit / space identifier, or location…"
                       value={searchTerm}
                       onChange={(e) => { setSearchTerm(e.target.value); setCurrentPage(1); }}
                       className="rumaya-search-input"
@@ -618,7 +623,7 @@ export const TenantDashboard: React.FC<TenantDashboardProps> = ({
                     onChange={(e) => { setSelectedType(e.target.value); setCurrentPage(1); }}
                     className="rumaya-select"
                   >
-                    <option value="all">All Room Types</option>
+                    <option value="all">All Accommodation Types</option>
                     {uniqueTypes.map((t) => (
                       <option key={t} value={t}>{t}</option>
                     ))}
@@ -645,6 +650,17 @@ export const TenantDashboard: React.FC<TenantDashboardProps> = ({
                     const paginatedRooms = currentList.slice((currentPage - 1) * itemsPerPage, currentPage * itemsPerPage);
 
                     if (paginatedRooms.length === 0) {
+                      if (favorites.length === 0) {
+                        return (
+                          <div className="empty-rooms-box tenant-favorites-empty">
+                            <p>You have no saved listings yet. Browse rooms and save options to compare them later.</p>
+                            <button type="button" className="button secondary" onClick={() => onNavigate('rooms')}>
+                              Browse Rooms
+                            </button>
+                          </div>
+                        );
+                      }
+
                       return (
                         <div className="empty-rooms-box">
                           <p>No boarding rooms matched your search or filter.</p>
@@ -662,6 +678,7 @@ export const TenantDashboard: React.FC<TenantDashboardProps> = ({
                     return (
                       <>
                         {paginatedRooms.map((room) => {
+                          const effectiveRoomStatus = room.occupancy_status === 'occupied' ? 'occupied' : room.status === 'occupied' ? 'vacant' : room.status;
                           const imageUrl = room.images && room.images.length > 0
                             ? room.images[0].url
                             : 'https://images.unsplash.com/photo-1522708323590-d24dbb6b0267?auto=format&fit=crop&w=360&q=80';
@@ -672,22 +689,22 @@ export const TenantDashboard: React.FC<TenantDashboardProps> = ({
                           const isFavorited = favorites.some((f) => f.id === room.id);
 
                           return (
-                            <div key={room.id} className="rumaya-room-row">
+                            <div key={room.id} className="rumaya-room-row tenant-favorite-room">
                               {/* Left Thumbnail with Badge */}
-                              <div className="room-img-container">
+                              <div className="room-img-container tenant-favorite-image">
                                 <img src={imageUrl} alt={room.title} className="room-thumb-img" />
                               </div>
 
                               {/* Main Room Info */}
-                              <div className="room-main-info">
+                              <div className="room-main-info tenant-favorite-info">
                                 <div className="room-badge-row">
                                   <span className="room-type-tag">{room.type || 'Standard Room'}</span>
-                                  <span className={`status-pill ${room.status === 'available' ? 'success' : 'warning'}`}>
-                                    {room.status === 'available' ? 'Available' : 'Reserved (Hold)'}
+                                  <span className={`status-pill ${effectiveRoomStatus === 'available' ? 'success' : 'warning'}`}>
+                                    {effectiveRoomStatus === 'vacant' ? 'Vacant' : effectiveRoomStatus === 'occupied' ? 'Occupied' : effectiveRoomStatus === 'available' ? 'Available' : effectiveRoomStatus === 'reserved' ? 'Reserved (Hold)' : 'Maintenance'}
                                   </span>
                                 </div>
                                 <h4 className="room-title-heading">
-                                  Room {room.room_number} — {room.title}
+                                  {room.room_number ? formatSpaceIdentifier(room.room_number) : 'Room'} — {room.title}
                                 </h4>
                                 <p className="room-loc-text">
                                   <BootstrapIcon name="geo" /> {room.location || 'Main Boarding Campus'}
@@ -709,7 +726,7 @@ export const TenantDashboard: React.FC<TenantDashboardProps> = ({
             </div>
 
                               {/* Room Metrics (Rate, Inquiry Status, Saved) */}
-                              <div className="room-metrics-col">
+                              <div className="room-metrics-col tenant-favorite-metrics">
                                 <div className="metric-box">
                                   <span className="metric-label">Monthly Rate</span>
                                   <strong className="metric-val">{formatMoney(room.price)}/mo</strong>
@@ -717,7 +734,7 @@ export const TenantDashboard: React.FC<TenantDashboardProps> = ({
                                 <div className="metric-box">
                                   <span className="metric-label">Availability</span>
                                   <span className="metric-sub text-success">
-                                    {room.status === 'available' ? 'Ready to Move' : 'Hold Pending'}
+                                    {effectiveRoomStatus === 'available' ? 'Ready to Move' : effectiveRoomStatus === 'vacant' ? 'Vacant · availability needs review' : effectiveRoomStatus === 'occupied' ? 'Occupied' : 'Hold Pending'}
                                   </span>
                                 </div>
                                 <div className="metric-box">
@@ -729,7 +746,7 @@ export const TenantDashboard: React.FC<TenantDashboardProps> = ({
                               </div>
 
                               {/* Action Buttons Column (Rumaya style) */}
-                              <div className="room-actions-col">
+                              <div className="room-actions-col tenant-favorite-actions">
                                 <button
                                   type="button"
                                   className="button secondary sm"
@@ -741,10 +758,10 @@ export const TenantDashboard: React.FC<TenantDashboardProps> = ({
 
                                 {hasPendingInquiry ? (
                                   <span className="pp-inquiry-pending-tag">Request Sent</span>
-                                ) : room.status === 'reserved' ? (
+                                ) : effectiveRoomStatus === 'reserved' ? (
                                   <span className="pp-inquiry-reserved-tag">Offer Hold</span>
-                                ) : room.status !== 'available' ? (
-                                  <span className="muted">This room is not currently available.</span>
+                                ) : effectiveRoomStatus !== 'available' ? (
+                                  <span className="muted">{effectiveRoomStatus === 'vacant' ? 'Vacant, but availability needs review.' : `This room is ${effectiveRoomStatus} and not currently available.`}</span>
                                 ) : hasActiveLease ? (
                                   <span className="muted">Apply after your current rental ends.</span>
                                 ) : (
@@ -845,7 +862,7 @@ export const TenantDashboard: React.FC<TenantDashboardProps> = ({
                     <strong>{user?.name}</strong>
                     <span className="muted">{user?.email}</span>
                     <span className="verified-badge">
-                      {hasActiveLease ? <><BootstrapIcon name="check" /> Verified Resident</> : <><BootstrapIcon name="search" /> Registered Applicant</>}
+                      {leaseStartsLater ? <><BootstrapIcon name="calendar" /> Lease Scheduled</> : hasActiveLease ? <><BootstrapIcon name="check" /> Verified Resident</> : <><BootstrapIcon name="search" /> Registered Applicant</>}
                     </span>
                   </div>
                 </div>
@@ -853,11 +870,11 @@ export const TenantDashboard: React.FC<TenantDashboardProps> = ({
                 <div className="landlord-summary-specs">
                   <div className="spec-row">
                     <span>Account Status:</span>
-                    <strong>{hasActiveLease ? 'Active Resident' : 'Applicant'}</strong>
+                    <strong>{leaseStartsLater ? 'Scheduled Tenant' : hasActiveLease ? 'Active Resident' : 'Applicant'}</strong>
                   </div>
                   <div className="spec-row">
                     <span>Assigned Room:</span>
-                    <strong>{hasActiveLease && activeLease ? `Room ${activeLease.room?.room_number}` : 'None'}</strong>
+                    <strong>{hasActiveLease && activeLease ? (formatSpaceIdentifier(activeLease.room?.room_number) || activeLease.room?.title || 'Rental space') : 'None'}</strong>
                   </div>
                   <div className="spec-row">
                     <span>My Inquiries:</span>
@@ -939,7 +956,7 @@ export const TenantDashboard: React.FC<TenantDashboardProps> = ({
               <table>
                 <thead>
                   <tr>
-                    <th>Room</th>
+                    <th>Rental listing</th>
                     <th>Date Submitted</th>
                     <th>My Note</th>
                     <th>Status</th>
@@ -951,7 +968,7 @@ export const TenantDashboard: React.FC<TenantDashboardProps> = ({
                     inquiries.map((inq) => (
                       <tr key={inq.id}>
                         <td>
-                          <strong>Room {inq.room?.room_number}</strong>
+                          <strong>{inq.room?.room_number ? formatSpaceIdentifier(inq.room.room_number) : 'Rental space'}</strong>
                           <span className="cell-sub">{inq.room?.title} ({formatMoney(inq.room?.price)}/mo)</span>
                         </td>
                         <td>{inq.created_at ? formatBusinessDate(inq.created_at) : '—'}</td>
@@ -1006,7 +1023,7 @@ export const TenantDashboard: React.FC<TenantDashboardProps> = ({
       {selectedRoomForInquiry && (
         <Modal
           isOpen={Boolean(selectedRoomForInquiry)}
-          title={`Inquire about Room ${selectedRoomForInquiry.room_number}`}
+          title={`Request ${formatSpaceIdentifier(selectedRoomForInquiry.room_number) || selectedRoomForInquiry.title}`}
           onClose={() => setSelectedRoomForInquiry(null)}
         >
           <form onSubmit={handleSubmitInquiry} className="inquiry-modal-form">

@@ -3,6 +3,7 @@ import { downloadProtectedPdf, formatMoney } from '../../api/client';
 import { Invoice, PaymentRecord } from '../../types';
 import { Modal } from '../Common/Modal';
 import { formatBusinessDateTime } from '../../utils/date';
+import { formatSpaceIdentifier } from '../../utils/roomTerminology';
 
 interface PaymentReceiptProps {
   payment: PaymentRecord | null;
@@ -32,7 +33,7 @@ export const PaymentReceipt: React.FC<PaymentReceiptProps> = ({ payment, invoice
       <dl>
         <div><dt>Reference number</dt><dd>{payment.reference_number || 'Recorded manually'}</dd></div>
         <div><dt>Invoice</dt><dd>{invoice?.invoice_number || (invoice ? `INV-${String(invoice.id).padStart(6, '0')}` : '—')} · {invoice?.billing_period || '—'}</dd></div>
-        <div><dt>Room</dt><dd>{invoice?.lease?.room?.room_number ? `Room ${invoice.lease.room.room_number}` : '—'}</dd></div>
+        <div><dt>Rental space</dt><dd>{invoice?.lease?.room?.room_number ? formatSpaceIdentifier(invoice.lease.room.room_number) : '—'}</dd></div>
         <div><dt>Payment method</dt><dd>{methodLabels[payment.method] || payment.method}</dd></div>
         <div><dt>Amount</dt><dd>{formatMoney(payment.amount)}</dd></div>
         <div><dt>Monthly rent</dt><dd>{formatMoney(invoice?.base_rent)}</dd></div>

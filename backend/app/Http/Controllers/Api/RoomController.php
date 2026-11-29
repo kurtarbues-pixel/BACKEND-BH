@@ -25,12 +25,15 @@ class RoomController extends Controller
     public function index(RoomSearchRequest $request)
     {
         $user = $request->user();
-        $query = Room::query()->with(['images', 'landlord.role'])->filter($request->validated());
+        $query = Room::query()->with(['images', 'landlord.role', 'currentLeases.tenant:id,name'])->filter($request->validated());
 
         if ($user?->isLandlord()) {
             $query->where('landlord_id', $user->id);
         } elseif (! $user?->isAdmin()) {
-            $query->where('status', 'available');
+            $query->where(function ($visible) {
+                $visible->whereIn('status', ['available', 'reserved'])
+                    ->orWhere(fn ($stale) => $stale->where('status', 'occupied')->whereDoesntHave('currentLeases'));
+            });
         }
 
         $rooms = $query->latest()->paginate($request->integer('per_page', 9));
@@ -38,10 +41,10 @@ class RoomController extends Controller
         return RoomResource::collection($rooms);
     }
 
-    public function show(Room $room)
+    public function show(Request $request, Room $room)
     {
         $this->authorize('view', $room);
-        $room->load(['images', 'landlord.role']);
+        $room->load(['images', 'landlord.role', 'currentLeases.tenant:id,name']);
 
         return new RoomResource($room);
     }
@@ -53,13 +56,17 @@ class RoomController extends Controller
         $data['landlord_id'] = $request->user()->id;
         $data['status'] = $data['status'] ?? 'available';
         $data['amenities'] = $data['amenities'] ?? [];
+        $data['room_number'] = filled($data['room_number'] ?? null) ? trim($data['room_number']) : null;
+        if (filled($data['street_landmark'] ?? null)) {
+            $data['location'] = $data['street_landmark'];
+        }
 
-        $exists = Room::where('landlord_id', $request->user()->id)
+        $exists = $data['room_number'] !== null && Room::where('landlord_id', $request->user()->id)
             ->where('room_number', $data['room_number'])
             ->exists();
         if ($exists) {
             throw ValidationException::withMessages([
-                'room_number' => 'You already have a room with this number.',
+                'room_number' => 'You already have a listing with this unit or space identifier.',
             ]);
         }
 
@@ -74,7 +81,29 @@ class RoomController extends Controller
     public function update(UpdateRoomRequest $request, Room $room)
     {
         abort_unless($request->user()->isAdmin() || $request->user()->can('update', $room), 403);
-        $room->update($request->validated());
+        $data = $request->validated();
+        if (array_key_exists('room_number', $data)) {
+            $data['room_number'] = filled($data['room_number']) ? trim($data['room_number']) : null;
+            $duplicateIdentifier = $data['room_number'] !== null && Room::where('landlord_id', $room->landlord_id)
+                ->where('room_number', $data['room_number'])
+                ->where('id', '!=', $room->id)
+                ->exists();
+            if ($duplicateIdentifier) {
+                throw ValidationException::withMessages([
+                    'room_number' => 'You already have a listing with this unit or space identifier.',
+                ]);
+            }
+        }
+        if (array_key_exists('street_landmark', $data)) {
+            $data['location'] = $data['street_landmark'];
+        } elseif (array_key_exists('location', $data)) {
+            // Preserve compatibility with older clients that only submit a single location string.
+            $data['street_landmark'] = $data['location'];
+            $data['province'] = $data['province_code'] = $data['province_type'] = null;
+            $data['city_municipality'] = $data['city_municipality_code'] = null;
+            $data['barangay'] = $data['barangay_code'] = null;
+        }
+        $room->update($data);
         ActivityLogger::log('room.updated', $room);
 
         return new RoomResource($room->fresh(['images', 'landlord.role']));

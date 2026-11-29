@@ -1,4 +1,10 @@
-const API_ROOT = import.meta.env.VITE_API_URL || '/api';
+declare global {
+  interface Window {
+    __BOARDEASE_CONFIG__?: { apiUrl?: string };
+  }
+}
+
+const API_ROOT = window.__BOARDEASE_CONFIG__?.apiUrl || import.meta.env.VITE_API_URL || '/api';
 const TOKEN_KEY = 'bhms-api-token';
 
 export function getToken(): string | null {

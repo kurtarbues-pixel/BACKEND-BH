@@ -7,12 +7,23 @@ import { Field } from '../../components/Common/Field';
 import { LoadingState, EmptyState, ErrorState } from '../../components/Common/States';
 import { StatusBadge } from '../../components/Common/StatusBadge';
 import { formatBusinessDateTime } from '../../utils/date';
+import { formatSpaceIdentifier } from '../../utils/roomTerminology';
 
 interface MaintenanceItem {
-  id: number; lease_id: number; title: string; description: string; status: 'pending' | 'in_progress' | 'resolved';
-  created_at: string; photo_path?: string | null; photo_url?: string | null; lease?: { room?: { room_number: string; title: string } };
+  id: number; lease_id: number; title: string; category?: MaintenanceCategory | null; description: string; status: 'pending' | 'in_progress' | 'resolved'; priority?: string | null;
+  created_at: string; photo_path?: string | null; photo_url?: string | null; lease?: { room?: { id?: number; room_number: string; title: string } };
   tenant?: { name: string }; landlord?: { name: string };
 }
+type MaintenanceCategory = 'plumbing' | 'electrical' | 'cleaning' | 'appliance' | 'structural' | 'other';
+const maintenanceCategories: { value: MaintenanceCategory; label: string }[] = [
+  { value: 'plumbing', label: 'Plumbing' },
+  { value: 'electrical', label: 'Electrical' },
+  { value: 'cleaning', label: 'Cleaning' },
+  { value: 'appliance', label: 'Appliance' },
+  { value: 'structural', label: 'Structural' },
+  { value: 'other', label: 'Other' },
+];
+const categoryLabel = (category?: string | null) => maintenanceCategories.find((option) => option.value === category)?.label || 'Uncategorized';
 type PhotoEdit = { file: File; previewUrl: string } | { remove: true };
 interface Props { announce: (message: string, kind?: 'success' | 'error' | 'warning' | 'info') => void; }
 
@@ -23,7 +34,12 @@ export const MaintenancePage: React.FC<Props> = ({ announce }) => {
   const [leases, setLeases] = useState<Lease[]>([]);
   const [leaseId, setLeaseId] = useState('');
   const [title, setTitle] = useState('');
+  const [category, setCategory] = useState<MaintenanceCategory>('other');
   const [description, setDescription] = useState('');
+  const [search, setSearch] = useState('');
+  const [roomFilter, setRoomFilter] = useState('all');
+  const [statusFilter, setStatusFilter] = useState('all');
+  const [categoryFilter, setCategoryFilter] = useState('all');
   const [photo, setPhoto] = useState<File | null>(null);
   const [photoError, setPhotoError] = useState('');
   const [photoEdits, setPhotoEdits] = useState<Record<number, PhotoEdit>>({});
@@ -35,6 +51,26 @@ export const MaintenancePage: React.FC<Props> = ({ announce }) => {
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
   const photoPreview = useMemo(() => photo ? URL.createObjectURL(photo) : '', [photo]);
+  const roomOptions = useMemo(() => {
+    const rooms = new Map<string, string>();
+    items.forEach((item) => {
+      const roomId = String(item.lease?.room?.id ?? item.lease_id);
+      const label = [item.lease?.room?.title, formatSpaceIdentifier(item.lease?.room?.room_number)].filter(Boolean).join(' · ') || `Rental ${roomId}`;
+      rooms.set(roomId, label);
+    });
+    return [...rooms.entries()].sort((a, b) => a[1].localeCompare(b[1]));
+  }, [items]);
+  const visibleItems = useMemo(() => {
+    const query = search.trim().toLocaleLowerCase();
+    return items.filter((item) => {
+      const searchable = [item.tenant?.name, item.lease?.room?.title, item.lease?.room?.room_number, item.title, item.description]
+        .filter(Boolean).join(' ').toLocaleLowerCase();
+      return (!query || searchable.includes(query))
+        && (roomFilter === 'all' || String(item.lease?.room?.id ?? item.lease_id) === roomFilter)
+        && (statusFilter === 'all' || item.status === statusFilter)
+        && (categoryFilter === 'all' || (categoryFilter === 'uncategorized' ? !item.category : item.category === categoryFilter));
+    });
+  }, [categoryFilter, items, roomFilter, search, statusFilter]);
   useEffect(() => () => { if (photoPreview) URL.revokeObjectURL(photoPreview); }, [photoPreview]);
   useEffect(() => () => {
     Object.values(photoEdits).forEach((edit) => { if ('previewUrl' in edit) URL.revokeObjectURL(edit.previewUrl); });
@@ -55,10 +91,10 @@ export const MaintenancePage: React.FC<Props> = ({ announce }) => {
     event.preventDefault(); if (!leaseId) return;
     setSaving(true);
     try {
-      const form = new FormData(); form.append('lease_id', leaseId); form.append('title', title.trim()); form.append('description', description.trim());
+      const form = new FormData(); form.append('lease_id', leaseId); form.append('title', title.trim()); form.append('category', category); form.append('description', description.trim());
       if (photo) form.append('photo', photo);
       await api('/maintenance-requests', { method: 'POST', body: form });
-      setTitle(''); setDescription(''); setPhoto(null); announce('Maintenance request submitted.'); await load();
+      setTitle(''); setCategory('other'); setDescription(''); setPhoto(null); announce('Maintenance request submitted.'); await load();
     } catch (err: any) { announce(err.message || 'Could not submit the request.', 'error'); }
     finally { setSaving(false); }
   };
@@ -121,8 +157,9 @@ export const MaintenancePage: React.FC<Props> = ({ announce }) => {
   return <div className="feature-page">
     <div className="welcome-block"><div><h2>{tenant ? 'Maintenance requests' : 'Property maintenance'}</h2><p className="muted">{tenant ? 'Report an issue and follow its progress.' : 'Review maintenance issues for your leased rooms.'}</p></div></div>
     {tenant && <Panel title="Report a problem" description="Share enough detail to help your landlord respond."><form className="form-grid" onSubmit={submit}>
-      <Field label="Rental / room" required><select value={leaseId} onChange={(event) => setLeaseId(event.target.value)} required><option value="">Choose your rental</option>{leases.filter((lease) => lease.status === 'active').map((lease) => <option key={lease.id} value={lease.id}>Room {lease.room?.room_number} · {lease.room?.title}</option>)}</select></Field>
+      <Field label="Rental / room" required><select value={leaseId} onChange={(event) => setLeaseId(event.target.value)} required><option value="">Choose your rental</option>{leases.filter((lease) => lease.status === 'active').map((lease) => <option key={lease.id} value={lease.id}>{lease.room?.room_number ? formatSpaceIdentifier(lease.room.room_number) : 'Room'} · {lease.room?.title}</option>)}</select></Field>
       <Field label="Issue" required><input value={title} onChange={(event) => setTitle(event.target.value)} maxLength={160} required placeholder="e.g. Leaking kitchen sink" /></Field>
+      <Field label="Category" required><select value={category} onChange={(event) => setCategory(event.target.value as MaintenanceCategory)} required>{maintenanceCategories.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}</select></Field>
       <Field label="Description" required><textarea rows={4} value={description} onChange={(event) => setDescription(event.target.value)} maxLength={5000} required placeholder="Describe what happened and where." /></Field>
       <Field label="Photo (optional)" hint="JPG, PNG, or WebP, up to 4 MB" error={photoError}>
         <div className="maintenance-photo-picker">
@@ -137,8 +174,15 @@ export const MaintenancePage: React.FC<Props> = ({ announce }) => {
       {!leases.some((lease) => lease.status === 'active') && !loading && <p className="muted">An active lease is required to submit a maintenance request.</p>}
     </form></Panel>}
     <Panel className="spaced-panel" title={tenant ? 'Your requests' : 'Requests'} description="Status updates are shared with the tenant.">
-      {loading ? <LoadingState /> : error ? <ErrorState error={error} retry={() => void load()} /> : items.length ? <div className="maintenance-list">{items.map((item) => <article className="maintenance-card" key={item.id}>
-        <div className="maintenance-card-head"><div><h3>{item.title}</h3><p className="muted">Room {item.lease?.room?.room_number} · {item.lease?.room?.title}{!tenant && item.tenant?.name ? ` · ${item.tenant.name}` : ''}</p></div><StatusBadge status={item.status} /></div>
+      {loading ? <LoadingState /> : error ? <ErrorState error={error} retry={() => void load()} /> : items.length ? <>
+        <div className="maintenance-request-filters" aria-label="Filter maintenance requests">
+          <label className="maintenance-request-search"><span>Search</span><input type="search" value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Tenant, room, or request description" /></label>
+          <label><span>Room</span><select value={roomFilter} onChange={(event) => setRoomFilter(event.target.value)}><option value="all">All rooms</option>{roomOptions.map(([id, label]) => <option key={id} value={id}>{label}</option>)}</select></label>
+          <label><span>Status</span><select value={statusFilter} onChange={(event) => setStatusFilter(event.target.value)}><option value="all">All statuses</option><option value="pending">Pending</option><option value="in_progress">In Progress</option><option value="resolved">Resolved</option></select></label>
+          <label><span>Category</span><select value={categoryFilter} onChange={(event) => setCategoryFilter(event.target.value)}><option value="all">All categories</option>{maintenanceCategories.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}{items.some((item) => !item.category) && <option value="uncategorized">Uncategorized (existing)</option>}</select></label>
+        </div>
+        {visibleItems.length ? <div className="maintenance-list">{visibleItems.map((item) => <article className="maintenance-card" key={item.id}>
+        <div className="maintenance-card-head"><div><div className="maintenance-request-title-row"><h3>{item.title}</h3><span className="maintenance-category-badge">{categoryLabel(item.category)}</span></div><p className="muted">{item.lease?.room?.title || 'Room'}{item.lease?.room?.room_number ? ` · ${formatSpaceIdentifier(item.lease.room.room_number)}` : ''}{!tenant && item.tenant?.name ? ` · ${item.tenant.name}` : ''}</p></div><StatusBadge status={item.status} /></div>
         <p>{item.description}</p>
         {(() => {
           const edit = photoEdits[item.id];
@@ -161,9 +205,11 @@ export const MaintenancePage: React.FC<Props> = ({ announce }) => {
             </div>}
           </>;
         })()}
+        {item.priority && <span className="maintenance-priority-badge">Priority: {item.priority}</span>}
         <small className="muted">Submitted {formatBusinessDateTime(item.created_at)}</small>
         {!tenant && <Field label="Request status"><select value={item.status} onChange={(event) => void changeStatus(item, event.target.value as MaintenanceItem['status'])}><option value="pending">Pending</option><option value="in_progress">In Progress</option><option value="resolved">Resolved</option></select></Field>}
-      </article>)}</div> : <EmptyState title="No requests yet" message={tenant ? 'Maintenance requests you submit will appear here.' : 'Your tenants have not reported any issues.'} />}
+      </article>)}</div> : <div className="maintenance-filter-empty" role="status"><strong>No requests match these filters.</strong><span>Try a different room, status, category, or search term.</span><button type="button" className="button secondary sm" onClick={() => { setSearch(''); setRoomFilter('all'); setStatusFilter('all'); setCategoryFilter('all'); }}>Clear filters</button></div>}
+      </> : <EmptyState title="No requests yet" message={tenant ? 'Maintenance requests you submit will appear here.' : 'Your tenants have not reported any issues.'} />}
     </Panel>
   </div>;
 };

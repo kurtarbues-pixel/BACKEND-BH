@@ -12,6 +12,8 @@ interface AccountsPageProps {
 
 export const AccountsPage: React.FC<AccountsPageProps> = ({ announce }) => {
   const [users, setUsers] = useState<User[]>([]);
+  const [roleFilter, setRoleFilter] = useState<'all' | 'admin' | 'landlord' | 'tenant'>('all');
+  const [search, setSearch] = useState('');
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
 
@@ -36,6 +38,20 @@ export const AccountsPage: React.FC<AccountsPageProps> = ({ announce }) => {
   useEffect(() => {
     loadUsers();
   }, [loadUsers]);
+
+  const normalizedSearch = search.trim().toLocaleLowerCase();
+  const filteredUsers = users.filter((account) => {
+    const matchesRole = roleFilter === 'all' || account.role === roleFilter;
+    const searchable = [account.name, account.email, account.username, account.phone, String(account.id)]
+      .filter(Boolean).join(' ').toLocaleLowerCase();
+    return matchesRole && (!normalizedSearch || searchable.includes(normalizedSearch));
+  });
+  const roleTabs = [
+    { id: 'all', label: 'All Users', count: users.length },
+    { id: 'admin', label: 'Admins', count: users.filter((account) => account.role === 'admin').length },
+    { id: 'landlord', label: 'Landlords', count: users.filter((account) => account.role === 'landlord').length },
+    { id: 'tenant', label: 'Tenants', count: users.filter((account) => account.role === 'tenant').length },
+  ] as const;
 
   const updateUserField = async (account: User, field: string, value: any) => {
     try {
@@ -93,11 +109,22 @@ export const AccountsPage: React.FC<AccountsPageProps> = ({ announce }) => {
         <ErrorState error={error} retry={loadUsers} />
       ) : (
         <Panel
-          title={`Registered Accounts (${users.length})`}
-          description="Administrative control over all system logins."
+          title={`${roleTabs.find((tab) => tab.id === roleFilter)?.label || 'All Users'} (${filteredUsers.length})`}
+          description="Search accounts or choose a role to narrow the list. Existing legacy accounts remain available under All Users."
         >
+          <div className="accounts-toolbar">
+            <label className="accounts-search">
+              <span>Search accounts</span>
+              <input type="search" value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Name, email, username, phone, or ID" />
+            </label>
+            <div className="accounts-role-tabs" role="group" aria-label="Filter accounts by role">
+              {roleTabs.map((tab) => <button type="button" aria-pressed={roleFilter === tab.id} className={`filter-chip ${roleFilter === tab.id ? 'active' : ''}`} key={tab.id} onClick={() => setRoleFilter(tab.id)}>{tab.label} ({tab.count})</button>)}
+            </div>
+          </div>
           {users.length === 0 ? (
             <EmptyState message="No user accounts found." />
+          ) : filteredUsers.length === 0 ? (
+            <EmptyState title="No matching accounts" message={normalizedSearch ? 'Try another search or clear the search field.' : `There are no ${roleTabs.find((tab) => tab.id === roleFilter)?.label.toLowerCase()} accounts.`} action={normalizedSearch ? <button type="button" className="button secondary sm" onClick={() => setSearch('')}>Clear search</button> : undefined} />
           ) : (
             <div className="table-scroll">
               <table>
@@ -113,7 +140,7 @@ export const AccountsPage: React.FC<AccountsPageProps> = ({ announce }) => {
                   </tr>
                 </thead>
                 <tbody>
-                  {users.map((account) => (
+                  {filteredUsers.map((account) => (
                     <tr key={account.id}>
                       <td>
                         <strong>{account.name}</strong>

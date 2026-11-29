@@ -13,6 +13,7 @@ import { LoadingState, ErrorState } from '../../components/Common/States';
 import { AdminDashboard } from './AdminDashboard';
 import { LandlordDashboard } from './LandlordDashboard';
 import { TenantDashboard } from './TenantDashboard';
+import { formatSpaceIdentifier } from '../../utils/roomTerminology';
 
 interface DashboardPageProps {
   onNavigate: (pageId: string) => void;
@@ -87,7 +88,7 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({ onNavigate, onCont
 
   // Landlord action: Offer room to applicant (24-hour hold safeguard)
   const handleApproveInquiry = async (inquiry: Inquiry) => {
-    if (!window.confirm(`Offer Room ${inquiry.room?.room_number} to ${inquiry.tenant?.name || 'tenant'}? They will have 24 hours to confirm reservation.`)) {
+    if (!window.confirm(`Offer ${inquiry.room?.room_number ? formatSpaceIdentifier(inquiry.room.room_number) : 'this room'} to ${inquiry.tenant?.name || 'tenant'}? They will have 24 hours to accept the rental offer.`)) {
       return;
     }
 
@@ -105,7 +106,7 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({ onNavigate, onCont
 
   // Landlord action: Reject inquiry
   const handleRejectInquiry = async (inquiry: Inquiry) => {
-    if (!window.confirm(`Decline inquiry for Room ${inquiry.room?.room_number} from ${inquiry.tenant?.name || 'applicant'}?`)) {
+    if (!window.confirm(`Decline the rental request for ${inquiry.room?.room_number ? formatSpaceIdentifier(inquiry.room.room_number) : 'this room'} from ${inquiry.tenant?.name || 'applicant'}?`)) {
       return;
     }
 
@@ -129,7 +130,7 @@ export const DashboardPage: React.FC<DashboardPageProps> = ({ onNavigate, onCont
         method: 'PATCH',
         body: JSON.stringify({ status: nextStatus }),
       });
-      announce?.(`Room ${room.room_number} status updated to ${nextStatus}.`, 'success');
+      announce?.(`${formatSpaceIdentifier(room.room_number) || 'Room'} status updated to ${nextStatus}.`, 'success');
       await loadData();
     } catch (err: any) {
       announce?.(err.message || 'Failed to update room availability.', 'error');

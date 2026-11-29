@@ -3,7 +3,7 @@ import { useAuth } from '../../context/AuthContext';
 import { formatMoney } from '../../api/client';
 import { AdminDashboardData, User } from '../../types';
 import { BootstrapIcon } from '../../components/Common/BootstrapIcon';
-import { formatBusinessDate, formatBusinessDateTime, getTodayDateString } from '../../utils/date';
+import { formatBusinessDate, formatBusinessDateTime } from '../../utils/date';
 
 interface AdminDashboardProps {
   data: AdminDashboardData;
@@ -13,8 +13,6 @@ interface AdminDashboardProps {
 
 export const AdminDashboard: React.FC<AdminDashboardProps> = ({ data, onNavigate }) => {
   const { user } = useAuth();
-
-  const currentDateStr = new Intl.DateTimeFormat('en-US', { weekday: 'short', month: 'short', day: '2-digit', year: 'numeric', timeZone: 'Asia/Manila' }).format(new Date(`${getTodayDateString()}T12:00:00+08:00`));
 
   // Calculate highest weekly activity for bar chart scaling
   const maxBarValue = Math.max(
@@ -26,7 +24,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ data, onNavigate
   const roomTypeEntries = Object.entries(data.rooms.by_type || {});
   const totalTypedRooms = roomTypeEntries.reduce((acc, [, count]) => acc + count, 0) || data.rooms.total || 1;
 
-  const typeColors = ['#576238', '#FFD95E', '#75804b', '#F0EADC', '#46502d', '#a69a6a'];
+  const typeColors = ['#065F46', '#10B981', '#047857', '#A7F3D0', '#34D399', '#6EE7B7'];
 
   const totalFlags = (data.finance.overdue_count || 0) + (data.operations.pending_inquiries || 0);
 
@@ -42,10 +40,6 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ data, onNavigate
         </div>
 
         <div className="admin-header-actions">
-          <div className="admin-date-badge">
-            <BootstrapIcon name="calendar" className="calendar-icon" />
-            <span>{currentDateStr}</span>
-          </div>
           <button
             type="button"
             className="button primary"
@@ -221,7 +215,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ data, onNavigate
         <div className="admin-panel chart-panel">
           <div className="panel-header-flex">
             <div>
-              <h4 className="panel-title">Units by Room Category</h4>
+              <h4 className="panel-title">Listings by Accommodation Type</h4>
               <p className="panel-subtitle">Inventory breakdown by accommodation type</p>
             </div>
           </div>

@@ -6,19 +6,49 @@ import { StatusBadge } from '../../components/Common/StatusBadge';
 import { Field } from '../../components/Common/Field';
 import { Modal } from '../../components/Common/Modal';
 import { LoadingState, EmptyState, ErrorState } from '../../components/Common/States';
+import { SearchableLocationSelect } from '../../components/Common/SearchableLocationSelect';
 import { formatBusinessDate, getBusinessDayOfMonth, getBusinessWeekday, getTodayDateString } from '../../utils/date';
+import { getBarangaysForCity, getCitiesForProvince, getPhilippineProvinces, LocationOption } from '../../utils/philippineLocations';
+import { formatSpaceIdentifier } from '../../utils/roomTerminology';
 
 interface RoomsPageProps {
   announce: (message: string, kind?: 'success' | 'error' | 'warning' | 'info') => void;
   onNavigate: (pageId: string) => void;
+  initialReviewRoomId?: number | null;
 }
 
 type RoomApiResponse = Room | { data: Room };
+type ListingReview = { id: number; lease_id: number; rating: number; review: string; status?: 'published' | 'hidden'; tenant?: { id?: number; name: string }; created_at: string; reported_by_user?: boolean };
+type TenantReviewRental = { lease: Lease; review: ListingReview | null };
+
+type CalendarEvent = 'available' | 'occupied' | 'upcoming' | 'lease-hold' | 'move-out-pending' | 'draft-hold' | 'offer-hold' | 'blocked' | 'maintenance' | 'unavailable';
+type CalendarDay = { date: string; available: boolean; occupancy_status?: 'occupied' | 'upcoming' | 'vacant'; reason: string | null; event?: CalendarEvent; room_id?: number; room_number?: string | null; room_title?: string };
+
+const roomHasCurrentOccupant = (room: Room): boolean => room.occupancy_status === 'occupied' || Number(room.current_tenant_count || 0) > 0;
+const effectiveRoomStatus = (room: Room): string => roomHasCurrentOccupant(room)
+  ? 'occupied'
+  : room.status === 'occupied' && room.occupancy_status === 'vacant' ? 'vacant' : room.status;
+const roomMatchesStatusFilter = (room: Room, status: string): boolean => {
+  const occupied = roomHasCurrentOccupant(room);
+  switch (status) {
+    case 'all': return true;
+    case 'occupied': return occupied;
+    // Vacant describes current occupancy, not whether a room can be rented.
+    // A vacant room can still be reserved or under maintenance.
+    case 'vacant': return !occupied;
+    case 'available': return !occupied && room.status === 'available' && room.is_reserved !== true;
+    case 'reserved': return !occupied && (room.is_reserved === true || room.status === 'reserved');
+    case 'maintenance': return !occupied && room.status === 'maintenance';
+    default: return false;
+  }
+};
+const roomStatusLabel = (room: Room): string => room.status === 'occupied' && room.occupancy_status === 'vacant'
+  ? 'Vacant' : effectiveRoomStatus(room) === 'occupied' ? 'Occupied' : effectiveRoomStatus(room);
 
 const unwrapRoom = (response: RoomApiResponse): Room =>
   'data' in response && response.data ? response.data : response as Room;
 
-export const RoomsPage: React.FC<RoomsPageProps> = ({ announce, onNavigate }) => {
+export const RoomsPage: React.FC<RoomsPageProps> = ({ announce, onNavigate, initialReviewRoomId }) => {
   const { user } = useAuth();
   const canManage = user?.role === 'landlord' || user?.role === 'staff';
   const isAdmin = user?.role === 'admin';
@@ -40,14 +70,24 @@ export const RoomsPage: React.FC<RoomsPageProps> = ({ announce, onNavigate }) =>
   const [detailLoading, setDetailLoading] = useState(false);
   const [detailError, setDetailError] = useState('');
   const detailRequestId = React.useRef(0);
-  const [roomReviews, setRoomReviews] = useState<Array<{ id: number; rating: number; review: string; tenant?: { name: string }; created_at: string }>>([]);
+  const openedReviewRoomId = React.useRef<number | null>(null);
+  const [roomReviews, setRoomReviews] = useState<ListingReview[]>([]);
   const [reviewsLoading, setReviewsLoading] = useState(false);
+  const [tenantReviewRentals, setTenantReviewRentals] = useState<TenantReviewRental[]>([]);
+  const [tenantReviewLoading, setTenantReviewLoading] = useState(false);
+  const [tenantReviewError, setTenantReviewError] = useState('');
+  const [reviewDrafts, setReviewDrafts] = useState<Record<number, { rating: number; review: string }>>({});
+  const [submittingReviewId, setSubmittingReviewId] = useState<number | null>(null);
+  const [reportingReviewId, setReportingReviewId] = useState<number | null>(null);
+  const [reportReason, setReportReason] = useState('spam');
+  const [reportDetails, setReportDetails] = useState('');
+  const [savingReviewReport, setSavingReviewReport] = useState(false);
   const [detailPhotoIndex, setDetailPhotoIndex] = useState(0);
   const [showRoomGallery, setShowRoomGallery] = useState(false);
   const [inquiryMessage, setInquiryMessage] = useState('');
   const [inquiryStartDate, setInquiryStartDate] = useState('');
   const [inquiryEndDate, setInquiryEndDate] = useState('');
-  const [calendarDays, setCalendarDays] = useState<{ date: string; available: boolean; reason: string | null }[]>([]);
+  const [calendarDays, setCalendarDays] = useState<CalendarDay[]>([]);
   const [calendarBlocks, setCalendarBlocks] = useState<{ id: number; start_date: string; end_date: string; reason?: string | null }[]>([]);
   const [calendarLoading, setCalendarLoading] = useState(false);
   const [blockStartDate, setBlockStartDate] = useState('');
@@ -57,11 +97,31 @@ export const RoomsPage: React.FC<RoomsPageProps> = ({ announce, onNavigate }) =>
   const [tenantRentalStatus, setTenantRentalStatus] = useState<'checking' | 'active' | 'none' | 'error'>('checking');
 
   // Form inputs
-  const [roomNumber, setRoomNumber] = useState('');
+  const [spaceIdentifier, setSpaceIdentifier] = useState('');
   const [title, setTitle] = useState('');
   const [type, setType] = useState('');
+  const [roomTypeCode, setRoomTypeCode] = useState('');
+  const [customRoomType, setCustomRoomType] = useState('');
   const [capacity, setCapacity] = useState('');
-  const [location, setLocation] = useState('');
+  const [streetLandmark, setStreetLandmark] = useState('');
+  const [locationAreas, setLocationAreas] = useState<LocationOption[]>([]);
+  const [locationCities, setLocationCities] = useState<LocationOption[]>([]);
+  const [locationBarangays, setLocationBarangays] = useState<LocationOption[]>([]);
+  const [provinceCode, setProvinceCode] = useState('');
+  const [provinceName, setProvinceName] = useState('');
+  const [provinceType, setProvinceType] = useState<'province' | 'region' | 'independent'>('province');
+  const [cityCode, setCityCode] = useState('');
+  const [cityName, setCityName] = useState('');
+  const [barangayCode, setBarangayCode] = useState('');
+  const [barangayName, setBarangayName] = useState('');
+  const [locationAreasLoading, setLocationAreasLoading] = useState(false);
+  const [locationCitiesLoading, setLocationCitiesLoading] = useState(false);
+  const [locationBarangaysLoading, setLocationBarangaysLoading] = useState(false);
+  const [provinceError, setProvinceError] = useState('');
+  const [cityError, setCityError] = useState('');
+  const [barangayError, setBarangayError] = useState('');
+  const [locationValidationError, setLocationValidationError] = useState('');
+  const [legacyAddressText, setLegacyAddressText] = useState('');
   const [price, setPrice] = useState<number | string>('');
   const [status, setStatus] = useState<RoomStatus>('available');
   const [amenities, setAmenities] = useState('');
@@ -70,6 +130,11 @@ export const RoomsPage: React.FC<RoomsPageProps> = ({ announce, onNavigate }) =>
   const [imagePreviews, setImagePreviews] = useState<string[]>([]);
   const [existingImages, setExistingImages] = useState<RoomImage[]>([]);
   const [deletingImageId, setDeletingImageId] = useState<number | null>(null);
+
+  const roomTypeOptions: LocationOption[] = [
+    'Single Room', 'Double Sharing', 'Triple Sharing', 'Quadruple Sharing',
+    'Dormitory', 'Studio Room', 'Bed Space', 'Family Room', 'Other',
+  ].map((name) => ({ code: name, name }));
 
   useEffect(() => {
     const urls = roomImages.map((file) => URL.createObjectURL(file));
@@ -92,12 +157,66 @@ export const RoomsPage: React.FC<RoomsPageProps> = ({ announce, onNavigate }) =>
     if (!detailRoom) { setRoomReviews([]); return; }
     let active = true;
     setReviewsLoading(true);
-    api<{ data: Array<{ id: number; rating: number; review: string; tenant?: { name: string }; created_at: string }> }>(`/rooms/${detailRoom.id}/reviews`)
+    api<{ data: ListingReview[] }>(`/rooms/${detailRoom.id}/reviews`)
       .then((result) => { if (active) setRoomReviews(result.data || []); })
       .catch(() => { if (active) setRoomReviews([]); })
       .finally(() => { if (active) setReviewsLoading(false); });
     return () => { active = false; };
   }, [detailRoom?.id]);
+
+  const submitRoomReview = async (event: React.FormEvent, leaseId: number) => {
+    event.preventDefault();
+    const draft = reviewDrafts[leaseId];
+    if (!draft?.rating || !draft.review.trim()) return;
+    setSubmittingReviewId(leaseId);
+    try {
+      const created = await api<ListingReview>(`/leases/${leaseId}/reviews`, {
+        method: 'POST',
+        body: { rating: draft.rating, review: draft.review.trim() },
+      });
+      setTenantReviewRentals((rows) => rows.map((row) => row.lease.id === leaseId
+        ? { ...row, review: { ...created, tenant: { id: user?.id, name: user?.name || 'Verified tenant' } } }
+        : row));
+      setRoomReviews((reviews) => [
+        { ...created, tenant: { id: user?.id, name: user?.name || 'Verified tenant' } },
+        ...reviews,
+      ]);
+      setReviewDrafts((drafts) => { const next = { ...drafts }; delete next[leaseId]; return next; });
+      if (detailRoom) {
+        const nextCount = Number(detailRoom.review_count || 0) + 1;
+        const nextAverage = ((Number(detailRoom.average_rating || 0) * Number(detailRoom.review_count || 0) + created.rating) / nextCount).toFixed(1);
+        const withUpdatedRating = { ...detailRoom, review_count: nextCount, average_rating: nextAverage };
+        setDetailRoom(withUpdatedRating);
+        setRooms((items) => items.map((item) => item.id === withUpdatedRating.id ? { ...item, review_count: nextCount, average_rating: nextAverage } : item));
+        void api<RoomApiResponse>(`/rooms/${detailRoom.id}`).then((response) => {
+          const updatedRoom = unwrapRoom(response);
+          setDetailRoom((current) => current?.id === updatedRoom.id ? updatedRoom : current);
+          setRooms((items) => items.map((item) => item.id === updatedRoom.id ? updatedRoom : item));
+        }).catch(() => undefined);
+      }
+      announce('Your review is published on this rental listing.');
+    } catch (err: any) {
+      announce(err.message || 'Could not submit your review.', 'error');
+    } finally {
+      setSubmittingReviewId(null);
+    }
+  };
+
+  const submitReviewReport = async (event: React.FormEvent, reviewId: number) => {
+    event.preventDefault();
+    setSavingReviewReport(true);
+    try {
+      await api(`/reviews/${reviewId}/reports`, { method: 'POST', body: { reason: reportReason, details: reportDetails.trim() || null } });
+      setRoomReviews((current) => current.map((review) => review.id === reviewId ? { ...review, reported_by_user: true } : review));
+      setReportingReviewId(null);
+      setReportDetails('');
+      announce('Report sent to Admin for review.');
+    } catch (err: any) {
+      announce(err.message || 'Could not report this review.', 'error');
+    } finally {
+      setSavingReviewReport(false);
+    }
+  };
 
   const loadRooms = useCallback(async () => {
     setLoading(true);
@@ -137,6 +256,107 @@ export const RoomsPage: React.FC<RoomsPageProps> = ({ announce, onNavigate }) =>
   }, [loadRooms]);
 
   useEffect(() => {
+    if (user?.role !== 'tenant') {
+      setTenantReviewRentals([]);
+      return;
+    }
+    let active = true;
+    setTenantReviewLoading(true);
+    setTenantReviewError('');
+    api<{ data: TenantReviewRental[] }>('/reviews/mine')
+      .then((result) => { if (active) setTenantReviewRentals(result.data || []); })
+      .catch((err: Error) => { if (active) setTenantReviewError(err.message || 'Could not check completed rentals.'); })
+      .finally(() => { if (active) setTenantReviewLoading(false); });
+    return () => { active = false; };
+  }, [user?.id, user?.role]);
+
+  useEffect(() => {
+    if (!initialReviewRoomId || loading || (user?.role === 'tenant' && tenantReviewLoading) || openedReviewRoomId.current === initialReviewRoomId) return;
+    const room = rooms.find((item) => item.id === initialReviewRoomId)
+      || tenantReviewRentals.find((row) => row.lease.room_id === initialReviewRoomId)?.lease.room;
+    if (!room) return;
+    openedReviewRoomId.current = initialReviewRoomId;
+    void openRoomDetails(room);
+  }, [initialReviewRoomId, loading, rooms, tenantReviewLoading, tenantReviewRentals, user?.role]);
+
+  useEffect(() => {
+    if (!isModalOpen) return;
+    let active = true;
+    setLocationAreasLoading(true);
+    setProvinceError('');
+    getPhilippineProvinces()
+      .then((items) => { if (active) setLocationAreas(items); })
+      .catch(() => { if (active) setProvinceError('Could not load the location directory. Select Retry to try again.'); })
+      .finally(() => { if (active) setLocationAreasLoading(false); });
+    return () => { active = false; };
+  }, [isModalOpen]);
+
+  const retryProvinceOptions = () => {
+    setLocationAreasLoading(true);
+    setProvinceError('');
+    void getPhilippineProvinces()
+      .then(setLocationAreas)
+      .catch(() => setProvinceError('The location directory could not be loaded. Please retry.'))
+      .finally(() => setLocationAreasLoading(false));
+  };
+
+  const retryCityOptions = () => {
+    if (!provinceCode) return;
+    const area = locationAreas.find((item) => item.code === provinceCode);
+    setLocationCitiesLoading(true);
+    setCityError('');
+    void getCitiesForProvince(
+      provinceCode,
+      provinceType === 'independent' || area?.isIndependentGroup
+        ? 'independent'
+        : provinceType === 'region' || area?.isNcrGroup ? 'region' : 'province'
+    )
+      .then(setLocationCities)
+      .catch(() => setCityError('Could not load cities for this area. Please retry.'))
+      .finally(() => setLocationCitiesLoading(false));
+  };
+
+  const retryBarangayOptions = () => {
+    if (!cityCode) return;
+    setLocationBarangaysLoading(true);
+    setBarangayError('');
+    void getBarangaysForCity(cityCode)
+      .then(setLocationBarangays)
+      .catch(() => setBarangayError('Could not load barangays for this city. Please retry.'))
+      .finally(() => setLocationBarangaysLoading(false));
+  };
+
+  useEffect(() => {
+    if (!provinceCode) { setLocationCities([]); return; }
+    let active = true;
+    const area = locationAreas.find((item) => item.code === provinceCode);
+    setLocationCitiesLoading(true);
+    setCityError('');
+    getCitiesForProvince(
+      provinceCode,
+      provinceType === 'independent' || area?.isIndependentGroup
+        ? 'independent'
+        : provinceType === 'region' || area?.isNcrGroup ? 'region' : 'province'
+    )
+      .then((items) => { if (active) setLocationCities(items); })
+      .catch(() => { if (active) setCityError('Could not load cities for this area. Select Retry to try again.'); })
+      .finally(() => { if (active) setLocationCitiesLoading(false); });
+    return () => { active = false; };
+  }, [provinceCode, provinceType, locationAreas]);
+
+  useEffect(() => {
+    if (!cityCode) { setLocationBarangays([]); return; }
+    let active = true;
+    setLocationBarangaysLoading(true);
+    setBarangayError('');
+    getBarangaysForCity(cityCode)
+      .then((items) => { if (active) setLocationBarangays(items); })
+      .catch(() => { if (active) setBarangayError('Could not load barangays for this city. Select Retry to try again.'); })
+      .finally(() => { if (active) setLocationBarangaysLoading(false); });
+    return () => { active = false; };
+  }, [cityCode]);
+
+  useEffect(() => {
     if (user?.role !== 'tenant') return;
     void refreshTenantRentalStatus();
     const refreshWhenVisible = () => {
@@ -152,11 +372,27 @@ export const RoomsPage: React.FC<RoomsPageProps> = ({ announce, onNavigate }) =>
 
   const openAddModal = () => {
     setEditingRoom(null);
-    setRoomNumber('');
+    setSpaceIdentifier('');
     setTitle('');
     setType('');
+    setRoomTypeCode('');
+    setCustomRoomType('');
     setCapacity('');
-    setLocation('');
+    setStreetLandmark('');
+    setProvinceCode('');
+    setProvinceName('');
+    setProvinceType('province');
+    setCityCode('');
+    setCityName('');
+    setBarangayCode('');
+    setBarangayName('');
+    setLocationCities([]);
+    setLocationBarangays([]);
+    setProvinceError('');
+    setCityError('');
+    setBarangayError('');
+    setLocationValidationError('');
+    setLegacyAddressText('');
     setPrice('');
     setStatus('available');
     setAmenities('');
@@ -169,11 +405,33 @@ export const RoomsPage: React.FC<RoomsPageProps> = ({ announce, onNavigate }) =>
 
   const openEditModal = (room: Room) => {
     setEditingRoom(room);
-    setRoomNumber(room.room_number);
+    setSpaceIdentifier(room.room_number);
     setTitle(room.title);
-    setType(room.type || '');
+    const standardRoomTypes = ['Single Room', 'Double Sharing', 'Triple Sharing', 'Quadruple Sharing', 'Dormitory', 'Studio Room', 'Bed Space', 'Family Room', 'Other'];
+    const isStandardRoomType = standardRoomTypes.includes(room.type || '');
+    setRoomTypeCode(room.type ? (isStandardRoomType ? room.type : 'Other') : '');
+    setType(room.type ? (isStandardRoomType ? room.type : 'Other') : '');
+    setCustomRoomType(room.type && !isStandardRoomType ? room.type : '');
     setCapacity(room.capacity?.toString() || '');
-    setLocation(room.location);
+    const hasStructuredAddress = Boolean(
+      (room.province_code || room.province_type === 'independent')
+      && room.city_municipality_code && room.barangay_code
+    );
+    setStreetLandmark(room.street_landmark || (hasStructuredAddress ? room.location : ''));
+    setLegacyAddressText(!hasStructuredAddress ? room.location : '');
+    setProvinceCode(room.province_code || (room.province_type === 'independent' ? 'independent-cities' : ''));
+    setProvinceName(room.province || '');
+    setProvinceType(room.province_type || 'province');
+    setCityCode(room.city_municipality_code || '');
+    setCityName(room.city_municipality || '');
+    setBarangayCode(room.barangay_code || '');
+    setBarangayName(room.barangay || '');
+    setLocationCities([]);
+    setLocationBarangays([]);
+    setLocationValidationError('');
+    setProvinceError('');
+    setCityError('');
+    setBarangayError('');
     setPrice(room.price);
     setStatus(room.status);
     setAmenities((room.amenities || []).join(', '));
@@ -203,15 +461,29 @@ export const RoomsPage: React.FC<RoomsPageProps> = ({ announce, onNavigate }) =>
 
   const handleSaveRoom = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!provinceCode || !cityCode || !barangayCode || !streetLandmark.trim()) {
+      setLocationValidationError('Select a province, city or municipality, and barangay, then enter the street or landmark.');
+      announce('Complete all required location fields before saving.', 'error');
+      return;
+    }
+    setLocationValidationError('');
     setIsSaving(true);
 
     const payload: RoomFormData = {
-      room_number: roomNumber.trim(),
+      room_number: spaceIdentifier.trim(),
       title: title.trim(),
-      type: type.trim() || null,
+      type: roomTypeCode === 'Other' ? (customRoomType.trim() || 'Other') : (roomTypeCode || null),
       capacity: capacity ? Number(capacity) : null,
       description: description.trim() || null,
-      location: location.trim(),
+      location: streetLandmark.trim(),
+      province: provinceName,
+      province_code: provinceType === 'independent' ? null : provinceCode,
+      province_type: provinceType,
+      city_municipality: cityName,
+      city_municipality_code: cityCode,
+      barangay: barangayName,
+      barangay_code: barangayCode,
+      street_landmark: streetLandmark.trim(),
       price: Number(price),
       status: status,
       amenities: amenities
@@ -292,7 +564,7 @@ export const RoomsPage: React.FC<RoomsPageProps> = ({ announce, onNavigate }) =>
   };
 
   const deleteRoom = async (room: Room) => {
-    if (!window.confirm(`Are you sure you want to delete Room ${room.room_number} (${room.title})?`)) {
+    if (!window.confirm(`Are you sure you want to delete ${formatSpaceIdentifier(room.room_number) || `listing “${room.title}”`}?`)) {
       return;
     }
 
@@ -317,12 +589,12 @@ export const RoomsPage: React.FC<RoomsPageProps> = ({ announce, onNavigate }) =>
       }
       return;
     }
-    if (room.status !== 'available') {
+    if (effectiveRoomStatus(room) !== 'available') {
       announce('This room is no longer available for a new inquiry.', 'warning');
       return;
     }
     setInquiryRoom(room);
-    setInquiryMessage(`I am interested in renting Room ${room.room_number}. Please let me know the requirements and move-in details.`);
+    setInquiryMessage(`I am interested in renting ${formatSpaceIdentifier(room.room_number) || room.title}. Please let me know the requirements and move-in details.`);
     setInquiryStartDate('');
     setInquiryEndDate('');
   };
@@ -355,7 +627,7 @@ export const RoomsPage: React.FC<RoomsPageProps> = ({ announce, onNavigate }) =>
     endDate.setUTCDate(endDate.getUTCDate() + 41);
     const end = endDate.toISOString().slice(0, 10);
     try {
-      const data = await api<{ days: { date: string; available: boolean; reason: string | null }[]; blocks?: typeof calendarBlocks }>(`/rooms/${room.id}/availability-calendar?start_date=${start}&end_date=${end}`);
+      const data = await api<{ days: CalendarDay[]; blocks?: typeof calendarBlocks }>(`/rooms/${room.id}/availability-calendar?start_date=${start}&end_date=${end}`);
       setCalendarDays(data.days || []);
       setCalendarBlocks(data.blocks || []);
     } catch (err: any) {
@@ -425,7 +697,7 @@ export const RoomsPage: React.FC<RoomsPageProps> = ({ announce, onNavigate }) =>
   };
 
   const filteredRooms = rooms.filter((r) => {
-    const matchesStatus = filter === 'all' || r.status === filter;
+    const matchesStatus = roomMatchesStatusFilter(r, filter);
     const query = roomSearch.trim().toLocaleLowerCase();
     const matchesSearch = !query || [r.room_number, r.title, r.location, r.type]
       .some((value) => value?.toLocaleLowerCase().includes(query));
@@ -443,12 +715,15 @@ export const RoomsPage: React.FC<RoomsPageProps> = ({ announce, onNavigate }) =>
       return {
         landlord,
         rooms: landlordRooms,
-        available: landlordRooms.filter((room) => room.status === 'available').length,
-        occupied: landlordRooms.filter((room) => room.status === 'occupied').length,
-        reserved: landlordRooms.filter((room) => room.status === 'reserved').length,
-        maintenance: landlordRooms.filter((room) => room.status === 'maintenance').length,
+        matchingRooms: landlordRooms.filter((room) => roomMatchesStatusFilter(room, filter)),
+        available: landlordRooms.filter((room) => roomMatchesStatusFilter(room, 'available')).length,
+        vacant: landlordRooms.filter((room) => roomMatchesStatusFilter(room, 'vacant')).length,
+        occupied: landlordRooms.filter((room) => roomMatchesStatusFilter(room, 'occupied')).length,
+        reserved: landlordRooms.filter((room) => roomMatchesStatusFilter(room, 'reserved')).length,
+        maintenance: landlordRooms.filter((room) => roomMatchesStatusFilter(room, 'maintenance')).length,
       };
-    });
+    })
+    .filter(({ matchingRooms }) => filter === 'all' || matchingRooms.length > 0);
 
   return (
     <div className="rooms-page">
@@ -479,7 +754,7 @@ export const RoomsPage: React.FC<RoomsPageProps> = ({ announce, onNavigate }) =>
       <div className="filter-bar">
         <span className="filter-label">Filter:</span>
         {user?.role === 'tenant' && <input type="search" className="room-list-search" aria-label="Search rooms" placeholder="Search by room, title, location, or type" value={roomSearch} onChange={(event) => setRoomSearch(event.target.value)} />}
-        {(canManage || isAdmin ? ['all', 'available', 'reserved', 'occupied', 'maintenance'] : ['all', 'available']).map((statusKey) => (
+        {(canManage || isAdmin ? ['all', 'available', 'vacant', 'reserved', 'occupied', 'maintenance'] : ['all', 'available']).map((statusKey) => (
           <button
             key={statusKey}
             type="button"
@@ -489,7 +764,7 @@ export const RoomsPage: React.FC<RoomsPageProps> = ({ announce, onNavigate }) =>
             {statusKey.charAt(0).toUpperCase() + statusKey.slice(1)}
             {statusKey === 'all'
               ? ` (${rooms.length})`
-              : ` (${rooms.filter((r) => r.status === statusKey).length})`}
+              : ` (${rooms.filter((room) => roomMatchesStatusFilter(room, statusKey)).length})`}
           </button>
         ))}
       </div>
@@ -514,27 +789,27 @@ export const RoomsPage: React.FC<RoomsPageProps> = ({ announce, onNavigate }) =>
             </label>
           </div>
           {visibleLandlords.length === 0 ? (
-            <EmptyState title="No landlords found" message={landlords.length ? 'Try a different search or landlord filter.' : 'No landlord accounts are registered yet.'} />
+            <EmptyState title={filter === 'all' ? 'No landlords found' : `No ${filter} rooms found`} message={filter !== 'all' && landlordSearch.trim() ? `No ${filter} rooms match this landlord search. Try another filter or search term.` : filter !== 'all' ? `No rooms match the ${filter} filter.` : landlords.length ? 'Try a different search or landlord filter.' : 'No landlord accounts are registered yet.'} />
           ) : (
             <div className="admin-landlord-room-list">
-              {visibleLandlords.map(({ landlord, rooms: landlordRooms, available, occupied, reserved, maintenance }) => {
+              {visibleLandlords.map(({ landlord, rooms: landlordRooms, matchingRooms, available, vacant, occupied, reserved, maintenance }) => {
                 const expanded = selectedLandlordId === landlord.id;
                 return <article className={`admin-landlord-room-card ${expanded ? 'expanded' : ''}`} key={landlord.id}>
                   <button type="button" className="admin-landlord-room-summary" aria-expanded={expanded} onClick={() => setSelectedLandlordId(expanded ? null : landlord.id)}>
                     <span className="admin-landlord-room-identity"><strong>{landlord.name}</strong><span>{landlord.email}{landlord.phone ? ` · ${landlord.phone}` : ''}</span></span>
-                    <span className="admin-landlord-room-count"><strong>{landlordRooms.length}</strong><span>{landlordRooms.length === 1 ? 'room' : 'rooms'}</span></span>
+                    <span className="admin-landlord-room-count"><strong>{filter === 'all' ? landlordRooms.length : matchingRooms.length}</strong><span>{filter === 'all' ? (landlordRooms.length === 1 ? 'room' : 'rooms') : `${filter} match${matchingRooms.length === 1 ? '' : 'es'}`}</span></span>
                     <span className="admin-landlord-room-statuses">
-                      <span>{available} available</span><span>{occupied} occupied</span><span>{maintenance} maintenance</span>{reserved > 0 && <span>{reserved} reserved</span>}
+                      <span>{available} available</span><span>{vacant} vacant</span><span>{occupied} occupied</span><span>{maintenance} maintenance</span>{reserved > 0 && <span>{reserved} reserved</span>}
                     </span>
-                    <span className="admin-landlord-room-toggle">{expanded ? 'Hide rooms' : 'View rooms'} <span aria-hidden="true">{expanded ? '−' : '+'}</span></span>
+                    <span className="admin-landlord-room-toggle">{expanded ? 'Hide rooms' : filter === 'all' ? 'View rooms' : `View ${matchingRooms.length} ${filter} room${matchingRooms.length === 1 ? '' : 's'}`} <span aria-hidden="true">{expanded ? '−' : '+'}</span></span>
                   </button>
                   {expanded && <div className="admin-landlord-room-details">
                     {landlordRooms.length === 0 ? <EmptyState message="This landlord has no room listings yet." /> : (
-                      (landlordRooms.filter((room) => filter === 'all' || room.status === filter).length === 0
+                      (matchingRooms.length === 0
                         ? <EmptyState title="No rooms match this status" message={`This landlord has no ${filter} rooms.`} />
-                        : <div className="admin-landlord-room-table-wrap"><table className="admin-landlord-room-table"><thead><tr><th>Room</th><th>Listing</th><th>Location</th><th>Monthly rent</th><th>Status</th><th>Details</th></tr></thead><tbody>
-                        {landlordRooms.filter((room) => filter === 'all' || room.status === filter).map((room) => <tr key={room.id}>
-                          <td>{room.room_number}</td><td>{room.title}</td><td>{room.location}</td><td>{formatMoney(room.price)}</td><td><StatusBadge status={room.status} /></td>
+                        : <div className="admin-landlord-room-table-wrap"><table className="admin-landlord-room-table"><thead><tr><th>Unit / Space</th><th>Listing Title</th><th>Location</th><th>Monthly rent</th><th>Status</th><th>Details</th></tr></thead><tbody>
+                        {matchingRooms.map((room) => <tr key={room.id}>
+                          <td>{formatSpaceIdentifier(room.room_number) || '—'}</td><td>{room.title}</td><td>{room.location}</td><td>{formatMoney(room.price)}</td><td><StatusBadge status={roomStatusLabel(room)} /></td>
                           <td><button type="button" className="button secondary sm" onClick={() => void openRoomDetails(room)}>View details</button></td>
                         </tr>)}
                       </tbody></table></div>)
@@ -572,8 +847,8 @@ export const RoomsPage: React.FC<RoomsPageProps> = ({ announce, onNavigate }) =>
           {filteredRooms.map((room) => (
               <article className="room-card" key={room.id} onClick={() => void openRoomDetails(room)}>
               <div className="room-card-top">
-              <StatusBadge status={room.status === 'reserved' ? 'Reserved (offer pending)' : room.status} />
-                <span className="room-number">Room {room.room_number}</span>
+              <StatusBadge status={room.status === 'reserved' ? 'Reserved (offer pending)' : roomStatusLabel(room)} />
+                {room.room_number && <span className="room-number">{formatSpaceIdentifier(room.room_number)}</span>}
               </div>
 
               <h3>{room.title}</h3>
@@ -613,12 +888,16 @@ export const RoomsPage: React.FC<RoomsPageProps> = ({ announce, onNavigate }) =>
                     >
                       Edit
                     </button>
-                    {room.status === 'reserved' ? (
+                    {effectiveRoomStatus(room) === 'occupied' ? (
+                      <span className="occupied-badge">Active Lease</span>
+                    ) : effectiveRoomStatus(room) === 'vacant' ? (
+                      <span className="muted">Vacant · availability needs review</span>
+                    ) : effectiveRoomStatus(room) === 'reserved' ? (
                       <div className="inline-actions">
                         <span className="occupied-badge">Offer Pending</span>
                         <button type="button" className="button secondary sm" onClick={(event) => { event.stopPropagation(); if (window.confirm('Cancel this room offer and make the room available?')) void toggleAvailability(room, 'available'); }}>Cancel Offer</button>
                       </div>
-                    ) : room.status === 'maintenance' ? (
+                    ) : effectiveRoomStatus(room) === 'maintenance' ? (
                       <button
                         type="button"
                         className="button secondary sm"
@@ -626,7 +905,7 @@ export const RoomsPage: React.FC<RoomsPageProps> = ({ announce, onNavigate }) =>
                       >
                         Set Available
                       </button>
-                    ) : room.status === 'available' ? (
+                    ) : effectiveRoomStatus(room) === 'available' ? (
                       <button
                         type="button"
                         className="button secondary sm"
@@ -647,13 +926,13 @@ export const RoomsPage: React.FC<RoomsPageProps> = ({ announce, onNavigate }) =>
                   </>
                 ) : isAdmin ? (
                   <span className="muted">Listing moderation is available in admin tools.</span>
-                ) : user?.role === 'tenant' && room.status === 'available' && tenantRentalStatus === 'active' ? null : user?.role === 'tenant' && room.status === 'available' && tenantRentalStatus !== 'none' ? (
+                ) : user?.role === 'tenant' && effectiveRoomStatus(room) === 'available' && tenantRentalStatus === 'active' ? null : user?.role === 'tenant' && effectiveRoomStatus(room) === 'available' && tenantRentalStatus !== 'none' ? (
                   <div className="room-request-restricted">
                     <span className="muted">{tenantRentalStatus === 'error' ? 'Rental status could not be checked.' : 'Checking rental status…'}</span>
                     {tenantRentalStatus === 'error' && <button type="button" className="button secondary sm" onClick={(event) => { event.stopPropagation(); void refreshTenantRentalStatus(); }}>Retry</button>}
                   </div>
-                ) : room.status === 'available' || room.status === 'reserved' ? (
-                  room.status === 'reserved' ? (
+                ) : effectiveRoomStatus(room) === 'available' || effectiveRoomStatus(room) === 'reserved' ? (
+                  effectiveRoomStatus(room) === 'reserved' ? (
                     <span className="muted not-available-text">Another applicant has a 24-hour offer for this room.</span>
                   ) : (
                     <button type="button" className="button primary full" onClick={(event) => { event.stopPropagation(); openInquiryModal(room); }}>
@@ -662,7 +941,7 @@ export const RoomsPage: React.FC<RoomsPageProps> = ({ announce, onNavigate }) =>
                   )
                 ) : (
                   <span className="muted not-available-text">
-                    {room.status === 'occupied' ? 'Currently Occupied' : 'Under Maintenance'}
+                    {effectiveRoomStatus(room) === 'occupied' ? 'Currently Occupied' : effectiveRoomStatus(room) === 'vacant' ? 'Vacant (availability needs review)' : 'Under Maintenance'}
                   </span>
                 )}
               </div>
@@ -675,22 +954,21 @@ export const RoomsPage: React.FC<RoomsPageProps> = ({ announce, onNavigate }) =>
       <Modal
         isOpen={isModalOpen}
         onClose={() => { if (!isSaving) setIsModalOpen(false); }}
-          title={editingRoom ? `Edit Room ${editingRoom.room_number}` : 'Add New Room'}
+          title={editingRoom ? `Edit Listing${editingRoom.room_number ? ` · ${formatSpaceIdentifier(editingRoom.room_number)}` : ''}` : 'Create Rental Listing'}
         maxWidth="600px"
       >
         <form className="form-grid" onSubmit={handleSaveRoom}>
-          <Field label="Room number" required>
+          <Field label="Unit / Space Identifier (Optional)" hint="For example: Unit A, Upstairs Room, Bed Space 2, or Unit 101.">
             <input
               type="text"
-              value={roomNumber}
-              onChange={(e) => setRoomNumber(e.target.value)}
-              placeholder="e.g. 101"
-              required
+              value={spaceIdentifier}
+              onChange={(e) => setSpaceIdentifier(e.target.value)}
+              placeholder="e.g. Unit A or Bed Space 2"
               maxLength={20}
             />
           </Field>
 
-          <Field label="Room name / title" required>
+          <Field label="Listing Title" required>
             <input
               type="text"
               value={title}
@@ -700,14 +978,24 @@ export const RoomsPage: React.FC<RoomsPageProps> = ({ announce, onNavigate }) =>
             />
           </Field>
 
-          <Field label="Room type">
-            <input
-              type="text"
-              value={type}
-              onChange={(e) => setType(e.target.value)}
-              placeholder="Single, Bedspace, Master, Studio…"
-            />
-          </Field>
+          <SearchableLocationSelect
+            id="room-type"
+            label="Accommodation Type"
+            placeholder="Search accommodation types…"
+            selectedCode={roomTypeCode}
+            selectedName={type}
+            options={roomTypeOptions}
+            required={false}
+            emptyMessage="No accommodation type matches that search. Choose Other to enter a custom type."
+            onClear={() => setRoomTypeCode('')}
+            onSelect={(option) => {
+              setRoomTypeCode(option.code);
+              setType(option.name);
+            }}
+          />
+          {roomTypeCode === 'Other' && <Field label="Other accommodation type" hint="Enter the type that best describes this listing.">
+            <input type="text" value={customRoomType} maxLength={50} onChange={(event) => setCustomRoomType(event.target.value)} placeholder="e.g. Loft room" />
+          </Field>}
 
           <Field label="Capacity" hint="Maximum number of occupants, if known.">
             <input
@@ -721,15 +1009,98 @@ export const RoomsPage: React.FC<RoomsPageProps> = ({ announce, onNavigate }) =>
             />
           </Field>
 
-          <Field label="Location / Wing / Floor" required>
+          <SearchableLocationSelect
+            id="room-province"
+            label="Province / Location group"
+            placeholder="Search provinces or groups…"
+            selectedCode={provinceCode}
+            selectedName={provinceName}
+            options={locationAreas}
+            loading={locationAreasLoading}
+            error={provinceError}
+            onRetry={retryProvinceOptions}
+            emptyMessage="No province or location group matches that search."
+            hint="Names follow the PSA PSGC. NCR and cities without a province are clearly grouped."
+            onClear={() => {
+              setProvinceCode('');
+              setCityCode(''); setCityName('');
+              setBarangayCode(''); setBarangayName('');
+              setLocationBarangays([]);
+            }}
+            onSelect={(option) => {
+              setProvinceCode(option.code);
+              setProvinceName(option.name);
+              setProvinceType(option.isNcrGroup ? 'region' : option.isIndependentGroup ? 'independent' : 'province');
+              setCityCode(''); setCityName('');
+              setBarangayCode(''); setBarangayName('');
+              setLocationCities([]); setLocationBarangays([]);
+              setLocationValidationError('');
+            }}
+          />
+
+          <SearchableLocationSelect
+            id="room-city-municipality"
+            label="City / Municipality"
+            placeholder={provinceCode ? 'Search cities or municipalities…' : 'Select a province first'}
+            selectedCode={cityCode}
+            selectedName={cityName}
+            options={locationCities}
+            disabled={!provinceCode}
+            loading={locationCitiesLoading}
+            error={cityError}
+            onRetry={retryCityOptions}
+            emptyMessage={provinceCode ? 'No cities or municipalities match that search.' : 'Select a province first.'}
+            onClear={() => {
+              setCityCode('');
+              setBarangayCode(''); setBarangayName('');
+              setLocationBarangays([]);
+            }}
+            onSelect={(option) => {
+              setCityCode(option.code);
+              setCityName(option.name);
+              setBarangayCode(''); setBarangayName('');
+              setLocationBarangays([]);
+              setLocationValidationError('');
+            }}
+          />
+
+          <SearchableLocationSelect
+            id="room-barangay"
+            label="Barangay"
+            placeholder={cityCode ? 'Search barangays…' : 'Select a city or municipality first'}
+            selectedCode={barangayCode}
+            selectedName={barangayName}
+            options={locationBarangays}
+            disabled={!cityCode}
+            loading={locationBarangaysLoading}
+            error={barangayError}
+            onRetry={retryBarangayOptions}
+            emptyMessage={cityCode ? 'No barangays match that search.' : 'Select a city or municipality first.'}
+            onClear={() => setBarangayCode('')}
+            onSelect={(option) => {
+              setBarangayCode(option.code);
+              setBarangayName(option.name);
+              setLocationValidationError('');
+            }}
+          />
+
+          {legacyAddressText && (
+            <p className="location-legacy-note" role="note">
+              This room has a saved free-text address: <strong>{legacyAddressText}</strong>. Select the administrative areas above and enter only its street or landmark below. The saved address stays unchanged unless you save this form.
+            </p>
+          )}
+
+          <Field label="Street / Landmark" hint="Enter a house number, street, subdivision, sitio, or nearby landmark." required>
             <input
               type="text"
-              value={location}
-              onChange={(e) => setLocation(e.target.value)}
-              placeholder="e.g. 2nd Floor, East Wing"
+              value={streetLandmark}
+              onChange={(e) => { setStreetLandmark(e.target.value); setLocationValidationError(''); }}
+              placeholder="e.g. 12 Rizal Street, near the public market"
               required
+              maxLength={255}
             />
           </Field>
+          {locationValidationError && <p className="field-error location-validation-message" role="alert">{locationValidationError}</p>}
 
           <Field label="Monthly rent (₱)" required>
             <input
@@ -876,6 +1247,8 @@ export const RoomsPage: React.FC<RoomsPageProps> = ({ announce, onNavigate }) =>
           const photos = detailRoom.images || [];
           const selectedPhoto = photos[detailPhotoIndex] || photos[0];
           const movePhoto = (direction: number) => setDetailPhotoIndex((index) => (index + direction + photos.length) % photos.length);
+          const rentalReviewsForRoom = tenantReviewRentals.filter((row) => row.lease.room_id === detailRoom.id);
+          const completedRentalReviews = rentalReviewsForRoom.filter((row) => row.lease.status === 'ended');
           return <div className="room-detail">
             <div className="room-detail-gallery">
               {selectedPhoto ? <div className="room-gallery-stage">
@@ -887,15 +1260,76 @@ export const RoomsPage: React.FC<RoomsPageProps> = ({ announce, onNavigate }) =>
                 <button type="button" className="room-gallery-count" onClick={() => setShowRoomGallery(true)}>▧ View gallery ({photos.length})</button>
               </div> : <div className="room-image-placeholder">No room photos uploaded</div>}
             </div>
-            <div className="room-detail-copy"><StatusBadge status={detailRoom.status} /><h3>Room {detailRoom.room_number} · {detailRoom.location}</h3><div className="room-detail-meta"><p><strong>Room type</strong><span>{detailRoom.type || 'Not specified'}</span></p><p><strong>Capacity</strong><span>{detailRoom.capacity ? `Up to ${detailRoom.capacity} occupants` : 'Not specified'}</span></p><p><strong>Location</strong><span>{detailRoom.location}</span></p></div><strong className="room-price">{formatMoney(detailRoom.price)} <small>per month</small></strong>{detailRoom.description ? <p>{detailRoom.description}</p> : <p className="muted">No room description has been provided.</p>}{detailRoom.amenities?.length ? <div className="amenities-tags" aria-label="Available amenities">{detailRoom.amenities.map((item) => <span className="amenity-tag" key={item}>{item}</span>)}</div> : <p className="muted">No amenities have been listed.</p>}{detailRoom.landlord && <div className="room-detail-landlord"><strong>Landlord: {detailRoom.landlord.name}</strong>{detailRoom.landlord.phone && <span>{detailRoom.landlord.phone}</span>}{detailRoom.landlord.email && <span>{detailRoom.landlord.email}</span>}</div>}
-              {user?.role === 'tenant' && (detailRoom.status === 'available' && tenantRentalStatus === 'none' ? <button type="button" className="button primary full" onClick={() => { detailRequestId.current += 1; setDetailRoom(null); openInquiryModal(detailRoom); }}>Request this room</button> : detailRoom.status === 'available' && tenantRentalStatus === 'active' ? null : detailRoom.status === 'available' && tenantRentalStatus === 'error' ? <div className="room-request-restricted detail-restricted"><p>Rental status could not be verified, so applications are paused.</p><button type="button" className="button secondary full" onClick={() => void refreshTenantRentalStatus()}>Retry status check</button></div> : detailRoom.status === 'available' ? <p className="muted">Checking rental status before enabling applications…</p> : <p className="muted not-available-text">This room is {detailRoom.status} and cannot receive a new inquiry.</p>)}
-              <section className="room-reviews" aria-label="Room reviews"><h4>Guest reviews {Number(detailRoom.review_count || 0) > 0 && <span className="room-rating-summary"><span aria-hidden="true">★</span> {Number(detailRoom.average_rating || 0).toFixed(1)} ({detailRoom.review_count})</span>}</h4>{reviewsLoading ? <p className="muted">Loading reviews…</p> : roomReviews.length ? roomReviews.map((review) => <article className="room-review-item" key={review.id}><div className="review-stars" aria-label={`${review.rating} out of 5 stars`}>{'★'.repeat(review.rating)}{'☆'.repeat(5 - review.rating)}</div><p>{review.review}</p><small className="muted">{review.tenant?.name || 'Verified tenant'} · {formatBusinessDate(review.created_at)}</small></article>) : <p className="muted">No approved reviews yet.</p>}</section>
+            <div className="room-detail-copy"><StatusBadge status={roomStatusLabel(detailRoom)} /><h3>{detailRoom.room_number ? `${formatSpaceIdentifier(detailRoom.room_number)} · ` : ''}{detailRoom.location}</h3><div className="room-detail-meta"><p><strong>Accommodation type</strong><span>{detailRoom.type || 'Not specified'}</span></p><p><strong>Capacity</strong><span>{detailRoom.capacity ? `Up to ${detailRoom.capacity} occupants` : 'Not specified'}</span></p><p><strong>Location</strong><span>{detailRoom.location}</span></p></div><strong className="room-price">{formatMoney(detailRoom.price)} <small>per month</small></strong>{detailRoom.description ? <p>{detailRoom.description}</p> : <p className="muted">No room description has been provided.</p>}{detailRoom.amenities?.length ? <div className="amenities-tags" aria-label="Available amenities">{detailRoom.amenities.map((item) => <span className="amenity-tag" key={item}>{item}</span>)}</div> : <p className="muted">No amenities have been listed.</p>}{detailRoom.landlord && <div className="room-detail-landlord"><strong>Landlord: {detailRoom.landlord.name}</strong>{detailRoom.landlord.phone && <span>{detailRoom.landlord.phone}</span>}{detailRoom.landlord.email && <span>{detailRoom.landlord.email}</span>}</div>}
+              {user?.role === 'tenant' && (effectiveRoomStatus(detailRoom) === 'available' && tenantRentalStatus === 'none' ? <button type="button" className="button primary full" onClick={() => { detailRequestId.current += 1; setDetailRoom(null); openInquiryModal(detailRoom); }}>Request this room</button> : effectiveRoomStatus(detailRoom) === 'available' && tenantRentalStatus === 'active' ? null : effectiveRoomStatus(detailRoom) === 'available' && tenantRentalStatus === 'error' ? <div className="room-request-restricted detail-restricted"><p>Rental status could not be verified, so applications are paused.</p><button type="button" className="button secondary full" onClick={() => void refreshTenantRentalStatus()}>Retry status check</button></div> : effectiveRoomStatus(detailRoom) === 'available' ? <p className="muted">Checking rental status before enabling applications…</p> : <p className="muted not-available-text">{effectiveRoomStatus(detailRoom) === 'vacant' ? 'Vacant, but availability must be reviewed before a new request.' : `This room is ${roomStatusLabel(detailRoom)} and cannot receive a new inquiry.`}</p>)}
+              <section className="room-reviews" aria-label="Ratings and reviews">
+                <h4>Ratings &amp; Reviews <span className="room-rating-summary"><span aria-hidden="true">?</span> {Number(detailRoom.average_rating || 0).toFixed(1)} / 5 ? {Number(detailRoom.review_count || 0)} {Number(detailRoom.review_count || 0) === 1 ? 'review' : 'reviews'}</span></h4>
+                {reviewsLoading ? <p className="muted">Loading reviews?</p> : roomReviews.length ? roomReviews.map((review) => <article className="room-review-item" key={review.id}>
+                  <div className="review-stars" aria-label={`${review.rating} out of 5 stars`}>{'?'.repeat(review.rating)}{'?'.repeat(5 - review.rating)}</div>
+                  <p>{review.review}</p>
+                  <small className="muted">{review.tenant?.name || 'Verified tenant'} ? {formatBusinessDate(review.created_at)} ? <span className="verified-review-label">Verified tenant</span></small>
+                  {(user?.role === 'tenant' || user?.role === 'landlord') && review.tenant?.id !== user.id && (review.reported_by_user ? <small className="muted">You reported this review.</small> : <>
+                    {reportingReviewId === review.id ? <form className="review-report-form" onSubmit={(event) => void submitReviewReport(event, review.id)}>
+                      <Field label="Reason for report" required><select value={reportReason} onChange={(event) => setReportReason(event.target.value)} required>
+                        <option value="spam">Spam or advertising</option><option value="abusive">Abusive or harassing content</option><option value="false_information">False or misleading information</option><option value="privacy">Personal or private information</option><option value="other">Other platform rule concern</option>
+                      </select></Field>
+                      <Field label="Details (optional)"><textarea rows={2} maxLength={2000} value={reportDetails} onChange={(event) => setReportDetails(event.target.value)} placeholder="Tell Admin what should be reviewed." /></Field>
+                      <div className="actions-cluster"><button type="submit" className="button danger-outline sm" disabled={savingReviewReport}>{savingReviewReport ? 'Sending?' : 'Send report'}</button><button type="button" className="button secondary sm" disabled={savingReviewReport} onClick={() => setReportingReviewId(null)}>Cancel</button></div>
+                    </form> : <button type="button" className="button secondary sm" onClick={() => { setReportingReviewId(review.id); setReportDetails(''); }}>Report review</button>}
+                  </>)}
+                </article>) : <p className="muted">No published reviews yet.</p>}
+                {user?.role === 'tenant' && <div className="listing-review-submit">
+                  <h5>Review this rental</h5>
+                  {tenantReviewLoading ? <p className="muted">Checking your rental history?</p>
+                    : tenantReviewError ? <p className="field-error">{tenantReviewError}</p>
+                    : completedRentalReviews.length ? completedRentalReviews.map(({ lease, review }) => review ? <p className="muted" key={lease.id}>You have already submitted a review for this completed rental.</p> : <form className="review-form" key={lease.id} onSubmit={(event) => void submitRoomReview(event, lease.id)}>
+                      <p className="muted">Completed rental: {formatBusinessDate(lease.start_date)} to {lease.end_date ? formatBusinessDate(lease.end_date) : 'ended'}.</p>
+                      <Field label="Your rating" required><div className="review-rating-picker" role="radiogroup" aria-label="Choose a rating from 1 to 5 stars">
+                        {[1, 2, 3, 4, 5].map((rating) => <button key={rating} type="button" role="radio" aria-checked={(reviewDrafts[lease.id]?.rating || 0) === rating} aria-label={`${rating} star${rating === 1 ? '' : 's'}`} className={(reviewDrafts[lease.id]?.rating || 0) >= rating ? 'selected' : ''} onClick={() => setReviewDrafts((drafts) => ({ ...drafts, [lease.id]: { rating, review: drafts[lease.id]?.review || '' } }))}>?</button>)}
+                      </div></Field>
+                      <Field label="Your review" hint="Tell others about your rental experience." required><textarea rows={4} minLength={10} maxLength={3000} value={reviewDrafts[lease.id]?.review || ''} onChange={(event) => setReviewDrafts((drafts) => ({ ...drafts, [lease.id]: { rating: drafts[lease.id]?.rating || 0, review: event.target.value } }))} required /></Field>
+                      <button type="submit" className="button primary" disabled={submittingReviewId === lease.id || !reviewDrafts[lease.id]?.rating || (reviewDrafts[lease.id]?.review.trim().length || 0) < 10}>{submittingReviewId === lease.id ? 'Publishing?' : 'Publish review'}</button>
+                    </form>)
+                    : rentalReviewsForRoom.some((row) => row.lease.status === 'active' || row.lease.status === 'draft') ? <p className="muted">You can review this rental after its rental period has ended.</p>
+                    : <p className="muted">A completed rental is required to write a review. Reviews publish immediately and cannot be edited by landlords.</p>}
+                </div>}
+
+              </section>
             </div>
+            {user?.role === 'landlord' && <section className="room-current-occupants" aria-label="Current room occupants">
+              <h4>Current occupants</h4>
+              {detailRoom.current_leases?.length ? detailRoom.current_leases.map((lease) => <article className="room-occupant-item" key={lease.id}>
+                <strong>{lease.tenant?.name || 'Tenant name unavailable'}</strong>
+                <span>Lease status: Active</span>
+                <span>Start: {formatBusinessDate(lease.start_date)}</span>
+                <span>End: {lease.end_date ? formatBusinessDate(lease.end_date) : 'Ongoing'}</span>
+                <span>Monthly rent: {formatMoney(lease.monthly_rent)}</span>
+              </article>) : <p className="muted">Vacant. There is no current active lease for this room.</p>}
+            </section>}
             <section className="availability-calendar" aria-label="Room availability calendar">
               <h4>Availability · next 6 weeks</h4>
+              <p className="availability-room-label">{detailRoom.room_number ? `${formatSpaceIdentifier(detailRoom.room_number)} · ` : ''}{detailRoom.title}</p>
+              <div className="availability-legend" aria-label="Calendar legend">
+                {([
+                  ['available', 'Available', '✓'],
+                  ['occupied', 'Occupied – active lease', '●'],
+                  ['upcoming', 'Upcoming lease', '→'],
+                  ['lease-hold', 'Held before lease start', '◷'],
+                  ['move-out-pending', 'Move-out pending', '⇄'],
+                  ['draft-hold', 'Draft lease hold', '✎'],
+                  ['offer-hold', 'Rental offer hold', '★'],
+                  ['blocked', 'Landlord blocked', '✕'],
+                  ['maintenance', 'Maintenance', '⚙'],
+                ] as [CalendarEvent, string, string][]).map(([event, label, symbol]) => (
+                  <span className="availability-legend-item" key={event}>
+                    <i className={`availability-legend-swatch is-${event}`} aria-hidden="true">{symbol}</i>
+                    <span>{label}</span>
+                  </span>
+                ))}
+              </div>
               <div className="availability-calendar-layout">
                 <div className="availability-calendar-main">
-                  {calendarLoading ? <p className="muted">Loading dates…</p> : <div className="availability-days">{calendarDays.map((day) => <span key={day.date} className={`availability-day ${day.available ? 'is-available' : 'is-unavailable'}`} title={day.reason || 'Available'}><strong>{getBusinessWeekday(day.date)}</strong><span>{getBusinessDayOfMonth(day.date)}</span></span>)}</div>}
+                  {calendarLoading ? <p className="muted">Loading dates…</p> : <div className="availability-days">{calendarDays.map((day) => { const event = day.event || (day.available ? 'available' : 'unavailable'); const occupancy = day.occupancy_status || (event === 'occupied' ? 'occupied' : event === 'upcoming' ? 'upcoming' : 'vacant'); const symbolMap: Record<string, string> = { available: '✓', occupied: '●', upcoming: '→', 'lease-hold': '◷', 'move-out-pending': '⇄', 'draft-hold': '✎', 'offer-hold': '★', blocked: '✕', maintenance: '⚙', unavailable: '—' }; return <span key={day.date} className={`availability-day is-${event}`} title={`${day.date} — ${occupancy === 'vacant' ? 'Vacant' : occupancy === 'upcoming' ? 'Upcoming lease' : 'Occupied'}${day.reason ? ` · ${day.reason}` : ''}`} aria-label={`${formatBusinessDate(day.date)}: ${occupancy === 'vacant' ? 'Vacant' : occupancy === 'upcoming' ? 'Upcoming lease' : 'Occupied'}${day.reason ? `, ${day.reason}` : ''}${day.room_number ? `, ${formatSpaceIdentifier(day.room_number)}` : ''}`}><strong>{getBusinessWeekday(day.date)}</strong><span className="availability-day-num">{getBusinessDayOfMonth(day.date)}</span><small className="availability-day-symbol" aria-hidden="true">{symbolMap[event] || ''}</small></span>; })}</div>}
                 </div>
                 {canManage && <form className="availability-block-form" onSubmit={addAvailabilityBlock}>
                   <strong className="availability-block-title">Block dates</strong>
@@ -922,7 +1356,7 @@ export const RoomsPage: React.FC<RoomsPageProps> = ({ announce, onNavigate }) =>
       <Modal
         isOpen={Boolean(inquiryRoom)}
         onClose={() => setInquiryRoom(null)}
-        title={`Request Room ${inquiryRoom?.room_number}`}
+        title={inquiryRoom ? `Request ${formatSpaceIdentifier(inquiryRoom.room_number) || 'Listing'}` : 'Rental Request'}
         maxWidth="500px"
       >
         {inquiryRoom && (

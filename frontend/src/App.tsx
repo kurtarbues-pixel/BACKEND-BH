@@ -28,8 +28,11 @@ function pageFromLocation(): string | null {
   return match && APP_PAGE_IDS.has(match[1]) ? match[1] : null;
 }
 
-function appPagePath(pageId: string, rentalSection?: 'rental' | 'applications'): string {
-  const query = pageId === 'leases' && rentalSection === 'applications' ? '?section=applications' : '';
+function appPagePath(pageId: string, rentalSection?: 'rental' | 'applications', reviewRoomId?: number | null): string {
+  const params = new URLSearchParams();
+  if (pageId === 'leases' && rentalSection === 'applications') params.set('section', 'applications');
+  if (pageId === 'rooms' && reviewRoomId) params.set('review_room_id', String(reviewRoomId));
+  const query = params.size ? `?${params.toString()}` : '';
   return `/app/${pageId}${query}`;
 }
 
@@ -41,6 +44,10 @@ export const App: React.FC = () => {
   const [tenantRentalSection, setTenantRentalSection] = useState<'rental' | 'applications'>(() =>
     new URLSearchParams(window.location.search).get('section') === 'applications' ? 'applications' : 'rental'
   );
+  const [reviewRoomId, setReviewRoomId] = useState<number | null>(() => {
+    const value = Number(new URLSearchParams(window.location.search).get('review_room_id'));
+    return Number.isInteger(value) && value > 0 ? value : null;
+  });
   const [messageLeaseId, setMessageLeaseId] = useState<number | null>(null);
   const [isResetRoute, setIsResetRoute] = useState(window.location.pathname === '/reset-password');
   const [notice, setNotice] = useState<NoticeData | null>(null);
@@ -97,6 +104,8 @@ export const App: React.FC = () => {
 
       setCurrentPage(pageId);
       setTenantRentalSection(pageId === 'leases' && new URLSearchParams(window.location.search).get('section') === 'applications' ? 'applications' : 'rental');
+      const requestedRoom = Number(new URLSearchParams(window.location.search).get('review_room_id'));
+      setReviewRoomId(pageId === 'rooms' && Number.isInteger(requestedRoom) && requestedRoom > 0 ? requestedRoom : null);
       setMessageLeaseId(null);
     };
     window.addEventListener('popstate', syncLocation);
@@ -150,7 +159,7 @@ export const App: React.FC = () => {
     return <AuthPage onSuccessNotice={(msg) => announce(msg, 'success')} />;
   }
 
-  const navigateToPage = (pageId: string) => {
+  const navigateToPage = (pageId: string, options?: { reviewRoomId?: number }) => {
     let destination = pageId;
     let rentalSection: 'rental' | 'applications' = 'rental';
     if (user.role === 'tenant' && pageId === 'inquiries') {
@@ -164,13 +173,15 @@ export const App: React.FC = () => {
       destination = 'dashboard';
     }
     if (user.role === 'tenant' && pageId === 'leases') rentalSection = 'rental';
+    const requestedReviewRoomId = destination === 'rooms' ? options?.reviewRoomId ?? null : null;
     const isCommonPage = destination === 'profile' || destination === 'notifications';
     const isAllowedPage = NAV_ITEMS.some((item) => item.id === destination && item.roles.includes(user.role));
     if (!isCommonPage && !isAllowedPage) destination = 'dashboard';
 
     setCurrentPage(destination);
     if (destination === 'leases') setTenantRentalSection(rentalSection);
-    const target = appPagePath(destination, rentalSection);
+    setReviewRoomId(requestedReviewRoomId);
+    const target = appPagePath(destination, rentalSection, requestedReviewRoomId);
     if (`${window.location.pathname}${window.location.search}` !== target) {
       window.history.pushState({}, '', target);
     }
@@ -195,7 +206,7 @@ export const App: React.FC = () => {
       onNewNotification={announce}
     >
       {activePageId === 'dashboard' && <DashboardPage onNavigate={navigateToPage} onContactLandlord={contactLandlord} announce={announce} />}
-      {activePageId === 'rooms' && <RoomsPage announce={announce} onNavigate={navigateToPage} />}
+      {activePageId === 'rooms' && <RoomsPage announce={announce} onNavigate={navigateToPage} initialReviewRoomId={reviewRoomId} />}
       {activePageId === 'leases' && user.role === 'tenant' ? (
         <div className="tenant-rental-page">
           <nav className="tenant-rental-tabs" aria-label="My rental sections">
@@ -206,9 +217,9 @@ export const App: React.FC = () => {
               My Applications
             </button>
           </nav>
-          {tenantRentalSection === 'applications' ? <InquiriesPage announce={announce} /> : <LeasesPage announce={announce} />}
+          {tenantRentalSection === 'applications' ? <InquiriesPage announce={announce} onOpenLease={() => navigateToPage('leases')} /> : <LeasesPage announce={announce} onNavigate={navigateToPage} />}
         </div>
-      ) : activePageId === 'leases' ? <LeasesPage announce={announce} /> : null}
+      ) : activePageId === 'leases' ? <LeasesPage announce={announce} onNavigate={navigateToPage} /> : null}
       {activePageId === 'inquiries' && user.role !== 'tenant' && <InquiriesPage announce={announce} />}
       {activePageId === 'billing' && <BillingPage announce={announce} />}
       {activePageId === 'maintenance' && <MaintenancePage announce={announce} />}

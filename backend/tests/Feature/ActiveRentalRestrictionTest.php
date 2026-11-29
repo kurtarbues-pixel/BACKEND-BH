@@ -46,18 +46,23 @@ class ActiveRentalRestrictionTest extends TestCase
         $this->assertDatabaseMissing('inquiries', ['room_id' => $available->id, 'tenant_id' => $tenant->id]);
     }
 
-    public function test_active_status_remains_blocking_after_contract_end_date_until_moveout_ends_lease(): void
+    public function test_expired_contract_is_ended_by_existing_sync_task_and_room_is_released(): void
     {
         $landlord = User::factory()->landlord()->create();
         $tenant = User::factory()->tenant()->create();
         $occupied = Room::factory()->create(['landlord_id' => $landlord->id, 'status' => 'occupied']);
         $available = Room::factory()->create(['landlord_id' => $landlord->id, 'status' => 'available']);
-        $this->activeLease($landlord, $tenant, $occupied, BusinessTime::today()->subDay()->toDateString());
+        $lease = $this->activeLease($landlord, $tenant, $occupied, BusinessTime::today()->subDay()->toDateString());
+
+        $this->artisan('leases:sync-expired')->assertExitCode(0);
+        $this->assertSame('ended', $lease->fresh()->status);
+        $this->assertNull($lease->fresh()->active_room_id);
+        $this->assertSame('available', $occupied->fresh()->status);
 
         Sanctum::actingAs($tenant);
         $this->postJson("/api/rooms/{$available->id}/inquiries", [
             'message' => 'I would like to rent this room.',
-        ])->assertUnprocessable()->assertJsonValidationErrors('rental');
+        ])->assertCreated();
     }
 
     public function test_pending_application_does_not_create_a_lease_or_prevent_normal_applications(): void
@@ -110,7 +115,10 @@ class ActiveRentalRestrictionTest extends TestCase
         $pending = Inquiry::factory()->create(['room_id' => $offerRoom->id, 'tenant_id' => $tenant->id, 'status' => Inquiry::PENDING]);
 
         Sanctum::actingAs($landlord);
-        $this->postJson("/api/inquiries/{$pending->id}/approve")
+        $this->postJson("/api/inquiries/{$pending->id}/approve", [
+            'monthly_rent' => $offerRoom->price,
+            'start_date' => BusinessTime::date(),
+        ])
             ->assertUnprocessable()->assertJsonValidationErrors('rental');
         $this->assertSame(Inquiry::PENDING, $pending->fresh()->status);
 

@@ -2,10 +2,11 @@ import { Room } from './room';
 import { User } from './auth';
 import { Charge } from './billing';
 
-export type LeaseStatus = 'active' | 'ended' | 'terminated';
+export type LeaseStatus = 'draft' | 'active' | 'ended' | 'terminated';
 
 export interface Lease {
   id: number;
+  inquiry_id?: number | null;
   room_id: number;
   tenant_id: number;
   monthly_rent: number | string;
@@ -13,10 +14,9 @@ export interface Lease {
   start_date: string;
   end_date?: string | null;
   status: LeaseStatus;
-  agreement_status?: 'legacy' | 'pending' | 'accepted';
+  agreement_status?: 'legacy' | 'draft' | 'pending' | 'accepted';
   agreement_accepted_at?: string | null;
   agreement_snapshot?: Record<string, string | null>;
-  inspections?: LeaseInspection[];
   created_at?: string;
   updated_at?: string;
   tenant?: User;
@@ -25,17 +25,6 @@ export interface Lease {
   charges?: Charge[];
 }
 
-export interface LeaseInspection {
-  id: number;
-  kind: 'move_in' | 'move_out';
-  inspection_date: string;
-  condition: string;
-  notes?: string | null;
-  damages_amount: number | string;
-  damage_description?: string | null;
-  status: 'pending' | 'completed';
-  completed_at?: string | null;
-}
 
 export interface LeaseFormData {
   room_id: number;

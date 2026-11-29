@@ -41,7 +41,8 @@ class InvoiceController extends Controller
             }
         }
 
-        $landlordId = $request->user()->isAdmin() ? null : $request->user()->id;
+        // This endpoint is landlord-only; always scope generation to that landlord.
+        $landlordId = $request->user()->id;
 
         $period = isset($data['period']) ? substr($data['period'], 0, 7) : null;
         return response()->json($generator->generate($period, $landlordId));
@@ -56,7 +57,7 @@ class InvoiceController extends Controller
             $query->whereHas('lease', fn ($q) => $q->where('tenant_id', $user->id));
         } elseif ($user->isLandlord()) {
             $query->whereHas('lease', fn ($q) => $q->where('landlord_id', $user->id));
-        } elseif (! $user->isAdmin()) {
+        } else {
             abort(403);
         }
 
@@ -121,7 +122,7 @@ class InvoiceController extends Controller
 
     public function pay(StorePaymentRequest $request, Invoice $invoice)
     {
-        abort_unless($request->user()->isAdmin() || $request->user()->can('pay', $invoice), 403);
+        abort_unless($request->user()->can('pay', $invoice), 403);
 
         $amount = $request->validated('amount');
         DB::transaction(function () use ($request, $invoice, $amount) {

@@ -35,7 +35,7 @@ class RentalWorkflowTest extends TestCase
         ])->assertUnprocessable();
     }
 
-    public function test_tenant_accepts_terms_movein_and_moveout_controls_room_and_damage_invoice(): void
+    public function test_walk_in_lease_can_end_without_inspections_and_damage_still_bills(): void
     {
         $landlord = User::factory()->landlord()->create();
         $tenant = User::factory()->tenant()->create();
@@ -55,35 +55,24 @@ class RentalWorkflowTest extends TestCase
         $pdfResponse = $this->get("/api/leases/{$leaseId}/agreement.pdf")->assertOk()->assertHeader('content-type', 'application/pdf');
         $this->assertStringStartsWith('%PDF-1.4', $pdfResponse->getContent());
 
-        Sanctum::actingAs($landlord);
-        $this->postJson("/api/leases/{$leaseId}/inspections", [
-            'kind' => 'move_in', 'inspection_date' => BusinessTime::date(), 'condition' => 'Clean and ready.',
-        ])->assertOk();
-        $this->assertSame('occupied', $room->fresh()->status);
-
         $otherTenant = User::factory()->tenant()->create();
+        Sanctum::actingAs($landlord);
         $this->postJson('/api/leases', [
             'room_id' => $room->id, 'tenant_id' => $otherTenant->id,
             'start_date' => now()->addDays(10)->toDateString(), 'monthly_rent' => 4500,
         ])->assertUnprocessable();
 
-        $this->postJson("/api/leases/{$leaseId}/inspections", [
-            'kind' => 'move_out', 'inspection_date' => BusinessTime::today()->addDay()->toDateString(),
-            'condition' => 'Door damaged.', 'damages_amount' => '850.00', 'damage_description' => 'Door repair',
-        ])->assertUnprocessable()->assertJsonValidationErrors('inspection_date');
-        $this->assertSame('active', $response->json('data.status'));
-        $this->assertSame('occupied', $room->fresh()->status);
-
-        $this->postJson("/api/leases/{$leaseId}/inspections", [
-            'kind' => 'move_out', 'inspection_date' => BusinessTime::date(),
-            'condition' => 'Door damaged.', 'damages_amount' => '850.00', 'damage_description' => 'Door repair',
+        $this->postJson("/api/leases/{$leaseId}/end", [
+            'damages_amount' => '850.00', 'damage_description' => 'Door repair',
         ])->assertOk()->assertJsonPath('lease.status', 'ended');
         $this->assertSame('available', $room->fresh()->status);
         $this->assertDatabaseHas('pending_charges', ['lease_id' => $leaseId, 'category' => 'OTHER', 'status' => 'billed']);
         $this->assertDatabaseHas('invoices', ['lease_id' => $leaseId, 'total_amount_due' => '850.00']);
+        $this->postJson("/api/leases/{$leaseId}/inspections", [
+            'kind' => 'move_out', 'inspection_date' => BusinessTime::date(), 'condition' => 'Legacy route should be unavailable.',
+        ])->assertNotFound();
     }
-
-    public function test_tenant_cannot_record_an_inspection_for_another_landlords_lease(): void
+    public function test_tenant_cannot_end_another_users_lease_and_inspection_endpoint_is_removed(): void
     {
         $landlord = User::factory()->landlord()->create();
         $tenant = User::factory()->tenant()->create();
@@ -91,16 +80,38 @@ class RentalWorkflowTest extends TestCase
         $lease = Lease::create([
             'room_id' => $room->id, 'tenant_id' => $tenant->id, 'landlord_id' => $landlord->id,
             'start_date' => now()->toDateString(), 'monthly_rent' => 4000, 'status' => 'active',
-            'agreement_status' => 'accepted', 'agreement_accepted_at' => now(),
+            'agreement_status' => 'accepted', 'agreement_accepted_at' => now(), 'active_room_id' => $room->id,
         ]);
 
         Sanctum::actingAs(User::factory()->tenant()->create());
-        $this->postJson("/api/leases/{$lease->id}/inspections", [
-            'kind' => 'move_in', 'inspection_date' => now()->toDateString(), 'condition' => 'Fine',
-        ])->assertForbidden();
+        $this->postJson("/api/leases/{$lease->id}/end")->assertForbidden();
+        $this->postJson("/api/leases/{$lease->id}/inspections", [])->assertNotFound();
+        $this->assertSame('active', $lease->fresh()->status);
     }
+    public function test_lease_ends_without_inspection_and_preserves_historical_inspection_records(): void
+    {
+        $landlord = User::factory()->landlord()->create();
+        $tenant = User::factory()->tenant()->create();
+        $room = Room::factory()->create(['landlord_id' => $landlord->id, 'status' => 'occupied']);
+        $lease = Lease::create([
+            'room_id' => $room->id, 'tenant_id' => $tenant->id, 'landlord_id' => $landlord->id,
+            'start_date' => BusinessTime::today()->subDays(4)->toDateString(),
+            'monthly_rent' => 4000, 'status' => 'active', 'active_room_id' => $room->id,
+            'agreement_status' => 'accepted', 'agreement_accepted_at' => now(),
+        ]);
+        $historicalInspection = \App\Models\LeaseInspection::create([
+            'lease_id' => $lease->id, 'recorded_by' => $landlord->id, 'kind' => 'move_in',
+            'inspection_date' => BusinessTime::today()->subDays(4)->toDateString(), 'condition' => 'Historical condition record',
+            'status' => 'completed', 'completed_at' => now(),
+        ]);
 
-    public function test_admin_can_review_lease_and_record_inspections_after_tenant_acceptance(): void
+        Sanctum::actingAs($landlord);
+        $this->postJson("/api/leases/{$lease->id}/end")->assertOk()->assertJsonPath('lease.status', 'ended');
+
+        $this->assertDatabaseHas('lease_inspections', ['id' => $historicalInspection->id, 'condition' => 'Historical condition record']);
+        $this->assertSame('available', $room->fresh()->status);
+    }
+    public function test_tenant_can_accept_and_admin_can_view_lease_without_any_inspection_step(): void
     {
         $landlord = User::factory()->landlord()->create();
         $tenant = User::factory()->tenant()->create();
@@ -113,16 +124,35 @@ class RentalWorkflowTest extends TestCase
         ]);
 
         Sanctum::actingAs($tenant);
-        $this->postJson("/api/leases/{$lease->id}/agreement/accept", ['agreement_accepted' => true])->assertOk();
+        $this->postJson("/api/leases/{$lease->id}/agreement/accept", ['agreement_accepted' => true])
+            ->assertOk()->assertJsonPath('lease.agreement_status', 'accepted');
 
         Sanctum::actingAs($admin);
         $this->getJson("/api/rooms/{$room->id}/availability-calendar?start_date=".now()->toDateString().'&end_date='.now()->addDays(2)->toDateString())->assertOk();
         $this->get("/api/leases/{$lease->id}/agreement.pdf")->assertOk();
-        $this->postJson("/api/leases/{$lease->id}/inspections", [
-            'kind' => 'move_in', 'inspection_date' => now()->toDateString(), 'condition' => 'Ready for occupancy.',
-        ])->assertOk();
+        $this->postJson("/api/leases/{$lease->id}/inspections", [])->assertNotFound();
     }
 
+    public function test_landlord_can_activate_an_already_accepted_legacy_draft_without_inspection(): void
+    {
+        $landlord = User::factory()->landlord()->create();
+        $tenant = User::factory()->tenant()->create();
+        $room = Room::factory()->create(['landlord_id' => $landlord->id, 'status' => 'reserved']);
+        $inquiry = \App\Models\Inquiry::factory()->create([
+            'room_id' => $room->id, 'tenant_id' => $tenant->id, 'status' => \App\Models\Inquiry::CONVERTED,
+        ]);
+        $lease = Lease::create([
+            'room_id' => $room->id, 'tenant_id' => $tenant->id, 'landlord_id' => $landlord->id,
+            'inquiry_id' => $inquiry->id, 'start_date' => BusinessTime::date(), 'monthly_rent' => 4000,
+            'status' => 'draft', 'agreement_status' => 'accepted', 'agreement_accepted_at' => now(),
+        ]);
+
+        Sanctum::actingAs($landlord);
+        $this->postJson("/api/leases/{$lease->id}/activate")
+            ->assertOk()->assertJsonPath('data.status', 'active');
+        $this->assertSame('occupied', $room->fresh()->status);
+        $this->assertSame('active', $lease->fresh()->status);
+    }
     public function test_landlord_cannot_block_or_reopen_another_landlords_room(): void
     {
         $owner = User::factory()->landlord()->create();
@@ -145,7 +175,7 @@ class RentalWorkflowTest extends TestCase
         $this->deleteJson("/api/rooms/{$room->id}/availability-blocks/{$block}")->assertForbidden();
     }
 
-    public function test_landlord_cannot_mark_a_leased_room_available_before_moveout(): void
+    public function test_landlord_cannot_mark_a_room_available_while_an_active_lease_covers_today(): void
     {
         $landlord = User::factory()->landlord()->create();
         $tenant = User::factory()->tenant()->create();

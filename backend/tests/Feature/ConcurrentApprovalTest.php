@@ -38,16 +38,23 @@ class ConcurrentApprovalTest extends TestCase
 
         Sanctum::actingAs($landlord);
         $this->postJson("/api/inquiries/{$inquiryB->id}/reject")->assertOk();
-        $this->postJson("/api/inquiries/{$inquiryA->id}/approve")->assertOk();
+        $this->postJson("/api/inquiries/{$inquiryA->id}/approve", [
+            'monthly_rent' => $room->price,
+            'start_date' => now()->toDateString(),
+        ])->assertOk();
         $this->assertEquals(Inquiry::APPROVED, $inquiryA->fresh()->status);
+        $leaseId = Lease::where('inquiry_id', $inquiryA->id)->value('id');
+        $this->assertNotNull($leaseId);
 
         Sanctum::actingAs($tenantA);
-        $this->postJson("/api/inquiries/{$inquiryA->id}/accept")->assertOk();
+        $this->postJson("/api/leases/{$leaseId}/agreement/accept", ['agreement_accepted' => true])
+            ->assertOk()->assertJsonPath('lease.status', 'active');
 
         $this->assertEquals(Inquiry::CONVERTED, $inquiryA->fresh()->status);
         $this->assertEquals(Inquiry::REJECTED, $inquiryB->fresh()->status);
         $this->assertEquals('occupied', $room->fresh()->status);
         $this->assertEquals(1, Lease::where('room_id', $room->id)->where('status', 'active')->count());
+        $this->assertEquals(0, Lease::where('room_id', $room->id)->where('status', 'draft')->count());
 
         $inquiryC = Inquiry::factory()->create([
             'room_id' => $room->id,
@@ -55,7 +62,10 @@ class ConcurrentApprovalTest extends TestCase
         ]);
 
         Sanctum::actingAs($landlord);
-        $this->postJson("/api/inquiries/{$inquiryC->id}/approve")
+        $this->postJson("/api/inquiries/{$inquiryC->id}/approve", [
+            'monthly_rent' => $room->price,
+            'start_date' => now()->toDateString(),
+        ])
             ->assertStatus(409)
             ->assertJsonFragment(['code' => 'room_taken']);
     }

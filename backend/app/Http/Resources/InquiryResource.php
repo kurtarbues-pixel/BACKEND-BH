@@ -16,6 +16,7 @@ class InquiryResource extends JsonResource
             'desired_end_date' => $this->desired_end_date?->toDateString(),
             'status' => ucfirst($this->status),
             'offer_expires_at' => $this->offer_expires_at,
+            'lease_id' => $this->whenLoaded('lease', fn () => $this->lease?->id),
             'decision_reason' => $this->decision_reason,
             'room' => $this->whenLoaded('room', fn () => new RoomResource($this->room)),
             'tenant' => $this->whenLoaded('tenant', fn () => $this->tenant->toAuthArray()),

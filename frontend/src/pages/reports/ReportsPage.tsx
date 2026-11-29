@@ -5,6 +5,7 @@ import { AdminDashboardData, Invoice, Lease, Room } from '../../types';
 import { Panel } from '../../components/Common/Panel';
 import { LoadingState, EmptyState, ErrorState } from '../../components/Common/States';
 import { formatBusinessDateTime, getCurrentMonthString } from '../../utils/date';
+import { formatSpaceIdentifier } from '../../utils/roomTerminology';
 
 interface LandlordSummary { tenant_count: number; monthly_revenue: string | number; overdue_invoices_count: number; overdue_amount: string | number; }
 interface ReportPayment { id: number; invoice: Invoice; amount: number | string; method: string; reference_number?: string | null; paid_at?: string | null; created_at?: string; }
@@ -24,7 +25,7 @@ export const ReportsPage: React.FC<Props> = ({ onNavigate }) => {
     setLoading(true); setError('');
     try {
       const [roomRows, leaseRows, invoiceRows, summary] = await Promise.all([
-        fetchAll<Room>('/rooms?per_page=50'), fetchAll<Lease>('/leases'), fetchAll<Invoice>('/invoices'),
+        fetchAll<Room>('/rooms?per_page=50'), isAdmin ? Promise.resolve([] as Lease[]) : fetchAll<Lease>('/leases'), isAdmin ? Promise.resolve([] as Invoice[]) : fetchAll<Invoice>('/invoices'),
         isAdmin ? api<AdminDashboardData>('/admin/dashboard') : api<LandlordSummary>('/landlord/dashboard'),
       ]);
       setRooms(roomRows); setLeases(leaseRows); setInvoices(invoiceRows);
@@ -37,13 +38,15 @@ export const ReportsPage: React.FC<Props> = ({ onNavigate }) => {
   const currentPeriod = getCurrentMonthString();
   const currentInvoices = invoices.filter((invoice) => invoice.billing_period === currentPeriod);
   const activeLeases = leases.filter((lease) => lease.status === 'active');
+  const activeLeaseCount = isAdmin ? adminSummary?.operations.active_leases || 0 : activeLeases.length;
   const currentPayments = currentInvoices.reduce((sum, invoice) => sum + Number(invoice.amount_paid || 0), 0);
-  const openBalance = invoices.reduce((sum, invoice) => sum + Math.max(0, Number(invoice.balance || 0)), 0);
+  const openBalance = isAdmin ? Number(adminSummary?.finance.outstanding_balance || 0) : invoices.reduce((sum, invoice) => sum + Math.max(0, Number(invoice.balance || 0)), 0);
   const roomStatus = useMemo(() => [
-    { label: 'Occupied', count: rooms.filter((room) => room.status === 'occupied').length },
-    { label: 'Available', count: rooms.filter((room) => room.status === 'available').length },
-    { label: 'Reserved', count: rooms.filter((room) => room.status === 'reserved').length },
-    { label: 'Maintenance', count: rooms.filter((room) => room.status === 'maintenance').length },
+    { label: 'Occupied', count: rooms.filter((room) => room.occupancy_status === 'occupied').length },
+    { label: 'Available', count: rooms.filter((room) => room.status === 'available' && room.occupancy_status !== 'occupied').length },
+    { label: 'Vacant · review needed', count: rooms.filter((room) => room.status === 'occupied' && room.occupancy_status === 'vacant').length },
+    { label: 'Reserved', count: rooms.filter((room) => room.status === 'reserved' && room.occupancy_status !== 'occupied').length },
+    { label: 'Maintenance', count: rooms.filter((room) => room.status === 'maintenance' && room.occupancy_status !== 'occupied').length },
   ], [rooms]);
   const paymentRows: ReportPayment[] = invoices.flatMap((invoice) => (invoice.payments || [])
     .filter((payment) => payment.transaction_status !== 'failed' && payment.paid_at)
@@ -62,8 +65,8 @@ export const ReportsPage: React.FC<Props> = ({ onNavigate }) => {
         {!isAdmin && <article className="report-stat-card"><span>Tenants with leases</span><strong>{tenantCount.toLocaleString()}</strong><small>Based on your rental records</small></article>}
         <article className="report-stat-card"><span>Total rooms</span><strong>{rooms.length.toLocaleString()}</strong><small>{roomStatus[0].count} occupied · {roomStatus[1].count} available</small></article>
         <article className="report-stat-card"><span>Occupancy</span><strong>{occupancy}%</strong><small>{roomStatus[0].count} of {rooms.length} rooms</small></article>
-        <article className="report-stat-card"><span>Active leases</span><strong>{activeLeases.length.toLocaleString()}</strong><small>{leases.length} total lease records</small></article>
-        <article className="report-stat-card"><span>Collected this month</span><strong>{formatMoney(isAdmin ? adminSummary?.finance.monthly_collected : landlordSummary?.monthly_revenue)}</strong><small>{currentInvoices.length} invoices in {currentPeriod}</small></article>
+        <article className="report-stat-card"><span>Active leases</span><strong>{activeLeaseCount.toLocaleString()}</strong><small>{isAdmin ? "Platform-wide active lease count" : `${leases.length} total lease records`}</small></article>
+        <article className="report-stat-card"><span>{isAdmin ? "Total successfully collected" : "Collected this month"}</span><strong>{formatMoney(isAdmin ? adminSummary?.finance.total_collected : landlordSummary?.monthly_revenue)}</strong><small>{isAdmin ? `${adminSummary?.finance.successful_payments_count || 0} successful payments` : `${currentInvoices.length} invoices in ${currentPeriod}`}</small></article>
         <article className="report-stat-card"><span>Outstanding balances</span><strong>{formatMoney(openBalance)}</strong><small>{isAdmin ? adminSummary?.finance.overdue_count || 0 : landlordSummary?.overdue_invoices_count || 0} overdue invoices</small></article>
       </div>
       <div className="reports-grid">
@@ -75,9 +78,19 @@ export const ReportsPage: React.FC<Props> = ({ onNavigate }) => {
           {!isAdmin && <button type="button" className="button secondary sm" onClick={() => onNavigate('leases')}>Open leases</button>}
         </Panel>
       </div>
-      <Panel title="Recent successful payments" description={`Latest recorded payments from ${isAdmin ? 'all platform invoices' : 'your leases'}.`}>
-        {paymentRows.length ? <><div className="table-scroll report-payment-table"><table><thead><tr>{isAdmin && <th>Tenant</th>}<th>Room</th><th>Invoice period</th><th>Reference</th><th>Method</th><th>Amount</th><th>Date</th></tr></thead><tbody>{paymentRows.map(({ id, invoice, amount, method, reference_number, paid_at, created_at }) => <tr key={id}>{isAdmin && <td>{invoice.lease?.tenant?.name || 'Tenant'}</td>}<td>{invoice.lease?.room?.room_number ? `Room ${invoice.lease.room.room_number}` : '—'}</td><td>{invoice.billing_period}</td><td>{reference_number || 'Recorded payment'}</td><td>{method.replace(/_simulated/g, ' (Simulated)')}</td><td><strong>{formatMoney(amount)}</strong></td><td>{formatBusinessDateTime(paid_at || created_at)}</td></tr>)}</tbody></table></div><div className="report-payment-cards">{paymentRows.map(({ id, invoice, amount, method, reference_number, paid_at, created_at }) => <article key={id}><strong>{formatMoney(amount)}</strong><span>Room {invoice.lease?.room?.room_number || '—'} · {invoice.billing_period}</span><small>{method.replace(/_simulated/g, ' (Simulated)')} · {reference_number || 'Recorded payment'}</small><small>{formatBusinessDateTime(paid_at || created_at)}</small></article>)}</div></> : <EmptyState message="No successful payments have been recorded yet." />}
-      </Panel>
-      <Panel title="Invoice status" description="Current balances from existing invoice records."><div className="report-invoice-summary"><div><span>Invoiced this month</span><strong>{formatMoney(currentInvoices.reduce((sum, invoice) => sum + Number(invoice.total_amount_due || 0), 0))}</strong></div><div><span>Paid this month</span><strong>{formatMoney(currentPayments)}</strong></div><div><span>Open invoices</span><strong>{invoices.filter((invoice) => Number(invoice.balance) > 0).length}</strong></div></div>{!isAdmin && <button type="button" className="button secondary sm" onClick={() => onNavigate('billing')}>Open billing records</button>}</Panel>
+      {isAdmin ? <Panel title="Platform collections" description="Aggregated totals from successful payment records and invoice balances.">
+        <div className="report-invoice-summary">
+          <div><span>Payment records</span><strong>{adminSummary?.finance.payments_recorded || 0}</strong></div>
+          <div><span>Successful payments</span><strong>{adminSummary?.finance.successful_payments_count || 0}</strong></div>
+          <div><span>Collected this month</span><strong>{formatMoney(adminSummary?.finance.monthly_collected)}</strong></div>
+          <div><span>Payments this month</span><strong>{adminSummary?.finance.monthly_payments_count || 0}</strong></div>
+          <div><span>Invoices generated</span><strong>{adminSummary?.finance.invoices_generated || 0}</strong></div>
+          <div><span>Total invoiced</span><strong>{formatMoney(adminSummary?.finance.total_invoiced)}</strong></div>
+          <div><span>Outstanding balance</span><strong>{formatMoney(adminSummary?.finance.outstanding_balance)}</strong></div>
+        </div>
+      </Panel> : <Panel title="Recent successful payments" description="Latest successful payments from your rental records.">
+        {paymentRows.length ? <><div className="table-scroll report-payment-table"><table><thead><tr><th>Rental space</th><th>Invoice period</th><th>Reference</th><th>Method</th><th>Amount</th><th>Date</th></tr></thead><tbody>{paymentRows.map(({ id, invoice, amount, method, reference_number, paid_at, created_at }) => <tr key={id}><td>{invoice.lease?.room?.room_number ? formatSpaceIdentifier(invoice.lease.room.room_number) : 'Not provided'}</td><td>{invoice.billing_period}</td><td>{reference_number || 'Recorded payment'}</td><td>{method.replace(/_simulated/g, ' (Simulated)')}</td><td><strong>{formatMoney(amount)}</strong></td><td>{formatBusinessDateTime(paid_at || created_at)}</td></tr>)}</tbody></table></div><div className="report-payment-cards">{paymentRows.map(({ id, invoice, amount, method, reference_number, paid_at, created_at }) => <article key={id}><strong>{formatMoney(amount)}</strong><span>{invoice.lease?.room?.room_number ? formatSpaceIdentifier(invoice.lease.room.room_number) : 'Rental space'} - {invoice.billing_period}</span><small>{method.replace(/_simulated/g, ' (Simulated)')} - {reference_number || 'Recorded payment'}</small><small>{formatBusinessDateTime(paid_at || created_at)}</small></article>)}</div></> : <EmptyState message="No successful payments have been recorded yet." />}
+      </Panel>}
+      {!isAdmin && <Panel title="Invoice status" description="Current balances from your invoice records."><div className="report-invoice-summary"><div><span>Invoiced this month</span><strong>{formatMoney(currentInvoices.reduce((sum, invoice) => sum + Number(invoice.total_amount_due || 0), 0))}</strong></div><div><span>Paid this month</span><strong>{formatMoney(currentPayments)}</strong></div><div><span>Open invoices</span><strong>{invoices.filter((invoice) => Number(invoice.balance) > 0).length}</strong></div></div><button type="button" className="button secondary sm" onClick={() => onNavigate('billing')}>Open billing records</button></Panel>}
     </>}</div>;
 };

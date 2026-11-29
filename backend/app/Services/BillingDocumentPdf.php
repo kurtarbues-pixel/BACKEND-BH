@@ -23,7 +23,7 @@ class BillingDocumentPdf
             'Landlord email: '.($lease?->landlord?->email ?? 'Not provided'),
             'Landlord phone: '.($lease?->landlord?->phone ?? 'Not provided'),
             'Room: '.($room?->room_number ?? '—').' - '.($room?->title ?? 'Rental room'),
-            'Property / location: '.($room?->location ?? 'Not provided'),
+            'Property / location: '.($room?->formattedLocation() ?? 'Not provided'),
             'Due date: '.$invoice->due_date?->toDateString(),
             'Payment status: '.strtoupper((string) $invoice->status),
             '',
