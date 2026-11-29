@@ -178,8 +178,8 @@ class RoomController extends Controller
             abort(404);
         }
 
-        Storage::disk('public')->delete($image->path);
         $image->delete();
+        Storage::disk('public')->delete($image->path);
 
         ActivityLogger::log('room.images.deleted', $room, ['image_id' => $image->id]);
 
@@ -187,6 +187,40 @@ class RoomController extends Controller
             'message' => 'Image removed.',
             'room' => new RoomResource($room->fresh(['images', 'landlord.role'])),
         ]);
+    }
+
+    public function replaceImage(Request $request, Room $room, RoomImage $image)
+    {
+        abort_unless($request->user()->isAdmin() || $request->user()->can('update', $room), 403);
+        abort_if($image->room_id !== $room->id, 404);
+
+        $validated = $request->validate([
+            'image' => ['required', 'file', 'image', 'mimes:jpg,jpeg,png,webp', 'max:2048'],
+        ]);
+        $newPath = $validated['image']->store('rooms/'.$room->id, 'public');
+        if (! $newPath) {
+            throw new \RuntimeException('The server could not save the replacement room photo.');
+        }
+
+        try {
+            $oldPath = \Illuminate\Support\Facades\DB::transaction(function () use ($image, $validated, $newPath) {
+                $lockedImage = RoomImage::query()->whereKey($image->id)->lockForUpdate()->firstOrFail();
+                $previousPath = $lockedImage->path;
+                $lockedImage->update([
+                    'path' => $newPath,
+                    'original_name' => $validated['image']->getClientOriginalName(),
+                ]);
+                return $previousPath;
+            });
+        } catch (\Throwable $exception) {
+            Storage::disk('public')->delete($newPath);
+            throw $exception;
+        }
+
+        Storage::disk('public')->delete($oldPath);
+        ActivityLogger::log('room.images.replaced', $room, ['image_id' => $image->id]);
+
+        return new RoomResource($room->fresh(['images', 'landlord.role']));
     }
 
     public function checkAvailability(Request $request, Room $room)

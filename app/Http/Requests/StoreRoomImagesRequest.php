@@ -19,7 +19,7 @@ class StoreRoomImagesRequest extends FormRequest
 
         return [
             'images' => ['required', 'array', 'min:1', "max:{$maxNew}"],
-            'images.*' => ['file', 'image', 'mimes:jpg,jpeg,png', 'max:2048'],
+            'images.*' => ['file', 'image', 'mimes:jpg,jpeg,png,webp', 'max:2048'],
             'replace' => ['sometimes', 'boolean'],
         ];
     }

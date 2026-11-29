@@ -62,6 +62,7 @@ Route::middleware(['auth:sanctum', ExpireInactiveToken::class])->group(function 
     Route::delete('/rooms/{room}/availability-blocks/{block}', [RoomController::class, 'destroyAvailabilityBlock'])->middleware('role:landlord,staff,admin');
     Route::patch('/rooms/{room}/availability', [RoomController::class, 'toggleAvailability'])->middleware('role:landlord,staff,admin');
     Route::post('/rooms/{room}/images', [RoomController::class, 'uploadImages'])->middleware('role:landlord,staff');
+    Route::post('/rooms/{room}/images/{image}/replace', [RoomController::class, 'replaceImage'])->middleware('role:landlord,staff');
     Route::delete('/rooms/{room}/images/{image}', [RoomController::class, 'destroyImage'])->middleware('role:landlord,staff');
 
     Route::post('/rooms/{room}/inquiries', [InquiryController::class, 'store'])->middleware('role:tenant');

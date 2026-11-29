@@ -45,6 +45,8 @@ class RoomImageUploadTest extends TestCase
         $response1->assertOk()
             ->assertJsonCount(2, 'data.images');
         $this->assertEquals(2, $room->images()->count());
+        $this->assertStringStartsWith('rooms/'.$room->id.'/', $room->images()->firstOrFail()->path);
+        Storage::disk('public')->assertExists($room->images()->firstOrFail()->path);
 
         // Upload second batch of 2 images without replace: should accumulate to 4
         $file3 = $this->makePngFile('photo3.png');
@@ -88,6 +90,9 @@ class RoomImageUploadTest extends TestCase
         $room = Room::factory()->create(['landlord_id' => $landlord->id]);
         Sanctum::actingAs($landlord);
 
+        Storage::disk('public')->put("rooms/{$room->id}/img1.jpg", 'image 1');
+        Storage::disk('public')->put("rooms/{$room->id}/img2.jpg", 'image 2');
+
         $image1 = RoomImage::create([
             'room_id' => $room->id,
             'path' => 'rooms/'.$room->id.'/img1.jpg',
@@ -108,6 +113,51 @@ class RoomImageUploadTest extends TestCase
         $this->assertDatabaseMissing('room_images', ['id' => $image1->id]);
         $this->assertDatabaseHas('room_images', ['id' => $image2->id]);
         $this->assertEquals(1, $room->images()->count());
+        Storage::disk('public')->assertMissing($image1->path);
+        Storage::disk('public')->assertExists($image2->path);
+    }
+
+    public function test_landlord_can_replace_a_photo_without_losing_its_record_or_other_room_photos(): void
+    {
+        $landlord = User::factory()->landlord()->create();
+        $room = Room::factory()->create(['landlord_id' => $landlord->id]);
+        Sanctum::actingAs($landlord);
+
+        $oldPath = "rooms/{$room->id}/old.jpg";
+        Storage::disk('public')->put($oldPath, 'old photo');
+        $image = RoomImage::create(['room_id' => $room->id, 'path' => $oldPath, 'original_name' => 'old.jpg', 'sort_order' => 1]);
+        $other = RoomImage::create(['room_id' => $room->id, 'path' => "rooms/{$room->id}/other.jpg", 'original_name' => 'other.jpg', 'sort_order' => 2]);
+
+        $response = $this->postJson("/api/rooms/{$room->id}/images/{$image->id}/replace", [
+            'image' => $this->makePngFile('replacement.png'),
+        ])->assertOk()->assertJsonPath('data.images.0.id', $image->id);
+
+        $image->refresh();
+        $this->assertNotSame($oldPath, $image->path);
+        $this->assertStringStartsWith('rooms/'.$room->id.'/', $image->path);
+        $this->assertSame('replacement.png', $image->original_name);
+        $this->assertDatabaseHas('room_images', ['id' => $other->id, 'path' => $other->path]);
+        Storage::disk('public')->assertMissing($oldPath);
+        Storage::disk('public')->assertExists($image->path);
+        $this->assertNotEmpty($response->json('data.images.0.url'));
+    }
+
+    public function test_landlord_cannot_upload_replace_or_delete_another_owners_room_photos(): void
+    {
+        $owner = User::factory()->landlord()->create();
+        $otherOwner = User::factory()->landlord()->create();
+        $room = Room::factory()->create(['landlord_id' => $owner->id]);
+        $path = "rooms/{$room->id}/private.jpg";
+        Storage::disk('public')->put($path, 'photo');
+        $image = RoomImage::create(['room_id' => $room->id, 'path' => $path, 'original_name' => 'private.jpg', 'sort_order' => 1]);
+        Sanctum::actingAs($otherOwner);
+
+        $this->postJson("/api/rooms/{$room->id}/images", ['images' => [$this->makePngFile('attempt.png')]])->assertForbidden();
+        $this->postJson("/api/rooms/{$room->id}/images/{$image->id}/replace", ['image' => $this->makePngFile('attempt.png')])->assertForbidden();
+        $this->deleteJson("/api/rooms/{$room->id}/images/{$image->id}")->assertForbidden();
+
+        $this->assertDatabaseHas('room_images', ['id' => $image->id, 'path' => $path]);
+        Storage::disk('public')->assertExists($path);
     }
 
     public function test_room_rejects_more_than_8_total_images(): void
