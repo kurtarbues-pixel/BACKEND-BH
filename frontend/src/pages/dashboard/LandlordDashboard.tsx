@@ -273,7 +273,17 @@ export const LandlordDashboard: React.FC<LandlordDashboardProps> = ({
                   return (
                     <div key={room.id} className="rumaya-room-row">
                       <div className="room-img-container">
-                        <img src={imageUrl} alt={room.title} className="room-thumb-img" />
+                        <img
+                          src={imageUrl}
+                          alt={room.title}
+                          className="room-thumb-img"
+                          onError={(event) => {
+                            // Uploaded files may be removed or unavailable while running locally.
+                            // Fall back once so the dashboard never shows a broken-image icon.
+                            event.currentTarget.onerror = null;
+                            event.currentTarget.src = 'https://images.unsplash.com/photo-1522708323590-d24dbb6b0267?auto=format&fit=crop&w=360&q=80';
+                          }}
+                        />
                       </div>
 
                       <div className="room-main-info">
