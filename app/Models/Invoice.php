@@ -16,10 +16,17 @@ class Invoice extends Model
     public const PARTIAL = 'partial';
     public const PAID = 'paid';
     public const OVERDUE = 'overdue';
+    public const REGULAR = 'regular';
+    public const FIRST_MONTH_RENT = 'first_month_rent';
+    public const SECURITY_DEPOSIT = 'security_deposit';
+    public const RESERVATION_FEE = 'reservation_fee';
+    public const OTHER_UPFRONT = 'other_upfront';
 
     protected $fillable = [
         'lease_id',
         'billing_period',
+        'invoice_type',
+        'description',
         'base_rent',
         'additional_charges_total',
         'total_amount_due',
@@ -56,9 +63,7 @@ class Invoice extends Model
 
     public function remainingBalance(): string
     {
-        return function_exists('bcsub')
-            ? bcsub((string) $this->total_amount_due, (string) $this->amount_paid, 2)
-            : number_format((float) $this->total_amount_due - (float) $this->amount_paid, 2, '.', '');
+        return bcsub((string) $this->total_amount_due, (string) $this->amount_paid, 2);
     }
 
     public function refreshPaymentStatus(): void

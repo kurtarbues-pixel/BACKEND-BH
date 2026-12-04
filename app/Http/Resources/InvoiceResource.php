@@ -13,6 +13,8 @@ class InvoiceResource extends JsonResource
             'id' => $this->id,
             'invoice_number' => 'INV-'.str_pad((string) $this->id, 6, '0', STR_PAD_LEFT),
             'billing_period' => $this->billing_period,
+            'invoice_type' => $this->invoice_type ?: 'regular',
+            'description' => $this->description,
             'base_rent' => $this->base_rent,
             'additional_charges_total' => $this->additional_charges_total,
             'total_amount_due' => $this->total_amount_due,

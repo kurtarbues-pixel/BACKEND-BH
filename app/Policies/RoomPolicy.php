@@ -11,7 +11,13 @@ class RoomPolicy
     {
         return $user->isAdmin()
             || ($user->isLandlord() && $room->landlord_id === $user->id)
-            || ($user->isTenant() && in_array($room->status, ['available', 'reserved'], true));
+            || ($user->isTenant() && (
+                in_array($room->status, ['available', 'reserved'], true)
+                || ($room->status === 'occupied' && (
+                    ($room->rental_arrangement ?? 'entire_room') === 'individual_space'
+                    || ! $room->currentLeases()->exists()
+                ))
+            ));
     }
 
     public function create(User $user): bool

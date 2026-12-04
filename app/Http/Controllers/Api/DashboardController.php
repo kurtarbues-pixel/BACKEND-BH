@@ -6,10 +6,12 @@ use App\Http\Controllers\Controller;
 use App\Models\Inquiry;
 use App\Models\Invoice;
 use App\Models\Lease;
+use App\Models\Payment;
 use App\Models\Role;
 use App\Models\Room;
 use App\Models\User;
 use App\Support\BusinessTime;
+use App\Services\RoomAvailabilityService;
 use Illuminate\Http\Request;
 
 class DashboardController extends Controller
@@ -27,15 +29,19 @@ class DashboardController extends Controller
         $invoices = Invoice::query()->where('billing_period', $period)
             ->when(! $isAdmin, fn ($query) => $query->whereHas('lease', fn ($leasesQuery) => $leasesQuery->where('landlord_id', $user->id)));
 
-        $totalRooms = (clone $rooms)->count();
-        $occupied = (clone $rooms)->where('status', 'occupied')->count();
-        $available = (clone $rooms)->where('status', 'available')->count();
-        $reserved = (clone $rooms)->where('status', 'reserved')->count();
-        $maintenance = (clone $rooms)->where('status', 'maintenance')->count();
-        $occupancy = $totalRooms > 0 ? round(($occupied / $totalRooms) * 100) : 0;
+        $roomRows = (clone $rooms)->get();
+        $totalRooms = $roomRows->count();
+        $capacityService = app(RoomAvailabilityService::class);
+        $spaceTotals = $roomRows->map(fn (Room $room) => [$room, $capacityService->capacitySummary($room)]);
+        $totalSpaces = (int) $spaceTotals->sum(fn ($row) => $row[1]['maximum_capacity']);
+        $occupied = (int) $spaceTotals->sum(fn ($row) => $row[1]['occupied_spaces']);
+        $available = $spaceTotals->filter(fn ($row) => $row[0]->status !== 'maintenance' && $row[1]['available_spaces'] > 0)->count();
+        $reserved = $spaceTotals->filter(fn ($row) => $row[0]->status !== 'maintenance' && $row[1]['reserved_spaces'] > 0)->count();
+        $maintenance = $roomRows->where('status', 'maintenance')->count();
+        $occupancy = $totalSpaces > 0 ? round(($occupied / $totalSpaces) * 100) : 0;
         $pendingInquiries = (clone $inquiries)->where('status', Inquiry::PENDING)->count();
         $openOffers = (clone $inquiries)->where('status', Inquiry::APPROVED)->where('offer_expires_at', '>', now())->count();
-        $monthlyRevenue = (clone $invoices)->whereIn('status', [Invoice::PAID, Invoice::PARTIAL])->sum('amount_paid');
+        $monthlyRevenue = (clone $invoices)->where('invoice_type', '!=', Invoice::SECURITY_DEPOSIT)->whereIn('status', [Invoice::PAID, Invoice::PARTIAL])->sum('amount_paid');
         $tenantCount = User::query()->whereHas('role', fn ($query) => $query->where('name', Role::TENANT))
             ->when(! $isAdmin, fn ($query) => $query->whereHas('tenantLeases', fn ($leaseQuery) => $leaseQuery->where('landlord_id', $user->id)))
             ->count();
@@ -54,7 +60,11 @@ class DashboardController extends Controller
             'occupancy' => [
                 'percent' => $occupancy,
                 'occupied' => $occupied,
-                'total' => $totalRooms,
+                'total' => $totalSpaces,
+                'occupied_rooms' => $spaceTotals->filter(fn ($row) => $row[1]['occupied_spaces'] > 0)->count(),
+                'total_rooms' => $totalRooms,
+                'available_spaces' => (int) $spaceTotals->sum(fn ($row) => ($row[0]->rental_arrangement ?? 'entire_room') === 'individual_space' ? $row[1]['available_spaces'] : 0),
+                'reserved_spaces' => (int) $spaceTotals->sum(fn ($row) => $row[1]['reserved_spaces']),
             ],
             'available_rooms' => $available,
             'reserved_rooms' => $reserved,
@@ -83,10 +93,12 @@ class DashboardController extends Controller
 
         // Total rooms and status breakdown
         $totalRooms = Room::count();
-        $roomsByStatus = Room::selectRaw('status, count(*) as count')
-            ->groupBy('status')
-            ->pluck('count', 'status')
-            ->toArray();
+        $roomsByStatus = [
+            'occupied' => Room::whereHas('currentLeases')->count(),
+            'available' => Room::whereDoesntHave('currentLeases')->where('status', 'available')->count(),
+            'reserved' => Room::whereDoesntHave('currentLeases')->where('status', 'reserved')->count(),
+            'maintenance' => Room::where('status', 'maintenance')->count(),
+        ];
 
         $roomsByType = Room::selectRaw('type, count(*) as count')
             ->groupBy('type')
@@ -106,7 +118,17 @@ class DashboardController extends Controller
         // Financial metrics
         $invoicesThisMonth = Invoice::where('billing_period', $period)->get();
         $totalBilledThisMonth = $invoicesThisMonth->sum('total_amount_due');
-        $totalCollectedThisMonth = $invoicesThisMonth->sum('amount_paid');
+        $monthStartUtc = BusinessTime::today()->startOfMonth()->utc();
+        $nextMonthStartUtc = BusinessTime::today()->startOfMonth()->addMonth()->utc();
+        $successfulPayments = Payment::query()->where('transaction_status', 'succeeded')->whereNotNull('paid_at');
+        $monthlySuccessfulPayments = (clone $successfulPayments)->where('paid_at', '>=', $monthStartUtc)->where('paid_at', '<', $nextMonthStartUtc);
+        $rentalPayments = (clone $successfulPayments)->whereHas('invoice', fn ($query) => $query->where('invoice_type', '!=', Invoice::SECURITY_DEPOSIT));
+        $monthlyRentalPayments = (clone $monthlySuccessfulPayments)->whereHas('invoice', fn ($query) => $query->where('invoice_type', '!=', Invoice::SECURITY_DEPOSIT));
+        $securityDepositPayments = (clone $successfulPayments)->whereHas('invoice', fn ($query) => $query->where('invoice_type', Invoice::SECURITY_DEPOSIT));
+        $totalCollectedThisMonth = (clone $monthlyRentalPayments)->sum('amount');
+        $securityDepositsThisMonth = (clone $monthlySuccessfulPayments)->whereHas('invoice', fn ($query) => $query->where('invoice_type', Invoice::SECURITY_DEPOSIT))->sum('amount');
+        $monthlyPaymentsCount = (clone $monthlySuccessfulPayments)->count();
+        $outstandingBalance = Invoice::query()->sum(\Illuminate\Support\Facades\DB::raw('CASE WHEN total_amount_due > amount_paid THEN total_amount_due - amount_paid ELSE 0 END'));
         $overdueInvoices = Invoice::where(function ($q) {
             $q->where('status', Invoice::OVERDUE)->orWhere(function ($sub) {
                 $sub->where('status', Invoice::UNPAID)->where('due_date', '<', BusinessTime::date());
@@ -170,6 +192,16 @@ class DashboardController extends Controller
             'finance' => [
                 'monthly_billed' => number_format((float) $totalBilledThisMonth, 2, '.', ''),
                 'monthly_collected' => number_format((float) $totalCollectedThisMonth, 2, '.', ''),
+                'monthly_payments_count' => $monthlyPaymentsCount,
+                'payments_recorded' => Payment::count(),
+                'successful_payments_count' => (clone $successfulPayments)->count(),
+                'total_collected' => number_format((float) (clone $rentalPayments)->sum('amount'), 2, '.', ''),
+                'security_deposits_collected' => number_format((float) (clone $securityDepositPayments)->sum('amount'), 2, '.', ''),
+                'monthly_security_deposits_collected' => number_format((float) $securityDepositsThisMonth, 2, '.', ''),
+                'outstanding_balance' => number_format((float) $outstandingBalance, 2, '.', ''),
+                'invoices_generated' => Invoice::count(),
+                'total_invoiced' => number_format((float) Invoice::sum('total_amount_due'), 2, '.', ''),
+                'monthly_invoices_generated' => $invoicesThisMonth->count(),
                 'overdue_count' => $overdueInvoices->count(),
                 'overdue_amount' => number_format((float) $totalOverdueAmount, 2, '.', ''),
             ],

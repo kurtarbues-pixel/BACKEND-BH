@@ -22,6 +22,7 @@ class Lease extends Model
         'monthly_rent',
         'status',
         'active_room_id',
+        'reserved_spaces',
         'agreement_status',
         'agreement_accepted_at',
         'agreement_accepted_ip',
@@ -69,11 +70,6 @@ class Lease extends Model
         return $this->hasMany(Invoice::class);
     }
 
-    public function inspections(): HasMany
-    {
-        return $this->hasMany(LeaseInspection::class)->orderBy('inspection_date');
-    }
-
     public function maintenanceRequests(): HasMany
     {
         return $this->hasMany(MaintenanceRequest::class);
@@ -89,14 +85,9 @@ class Lease extends Model
         return $this->hasOne(RentalReview::class);
     }
 
-    public function moveInInspection(): HasOne
+    public function leaveRequests(): HasMany
     {
-        return $this->hasOne(LeaseInspection::class)->where('kind', 'move_in');
-    }
-
-    public function moveOutInspection(): HasOne
-    {
-        return $this->hasOne(LeaseInspection::class)->where('kind', 'move_out');
+        return $this->hasMany(LeaveRequest::class);
     }
 
     public function agreementSnapshot(): array
@@ -106,7 +97,7 @@ class Lease extends Model
             'tenant_name' => $this->tenant?->name ?? 'Tenant',
             'room_number' => $this->room?->room_number ?? '—',
             'room_title' => $this->room?->title ?? 'Rental room',
-            'location' => $this->room?->location ?? '',
+            'location' => $this->room?->formattedLocation() ?? '',
             'monthly_rent' => (string) $this->monthly_rent,
             'start_date' => $this->start_date?->toDateString(),
             'end_date' => $this->end_date?->toDateString(),

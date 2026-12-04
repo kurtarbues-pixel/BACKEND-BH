@@ -11,13 +11,12 @@ class InvoicePolicy
     {
         $lease = $invoice->lease;
 
-        return $user->isAdmin()
-            || $lease->tenant_id === $user->id
+        return $lease->tenant_id === $user->id
             || $lease->landlord_id === $user->id;
     }
 
     public function pay(User $user, Invoice $invoice): bool
     {
-        return $user->isAdmin() || ($user->isLandlord() && $invoice->lease->landlord_id === $user->id);
+        return ($user->isLandlord() || $user->isStaff()) && $invoice->lease->landlord_id === $user->id;
     }
 }

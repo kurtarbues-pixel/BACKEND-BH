@@ -12,6 +12,9 @@ use App\Models\Payment;
 use App\Services\BillingDocumentPdf;
 use App\Services\ActivityLogger;
 use App\Services\InvoiceGenerator;
+use App\Services\RoomAvailabilityService;
+use App\Services\TenantActiveRental;
+use App\Services\UpfrontPaymentWorkflow;
 use App\Support\BusinessTime;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
@@ -23,28 +26,58 @@ class InvoiceController extends Controller
     public function generate(Request $request, InvoiceGenerator $generator)
     {
         $data = $request->validate([
-            'period' => ['nullable', 'date_format:Y-m,Y-m-d'],
+            // `period` remains compatible with month-only automated callers and
+            // older clients that sent a full date in this field.
+            'period' => ['nullable', 'regex:/^\d{4}-\d{2}(?:-\d{2})?$/'],
+            'due_date' => ['nullable', 'date_format:Y-m-d'],
         ], [
-            'period.date_format' => 'Choose a valid billing month or invoice date.',
+            'period.regex' => 'Choose a valid billing month or invoice date.',
+            'due_date.date_format' => 'Choose a valid invoice due date.',
         ]);
 
-        if (isset($data['period'])) {
-            $dateParts = explode('-', $data['period']);
+        $periodInput = $data['period'] ?? null;
+        $selectedDueDate = $data['due_date'] ?? null;
+
+        if ($periodInput !== null) {
+            $dateParts = explode('-', $periodInput);
             $year = (int) ($dateParts[0] ?? 0);
             $month = (int) ($dateParts[1] ?? 0);
             $day = isset($dateParts[2]) ? (int) $dateParts[2] : 1;
 
             if (! checkdate($month, $day, $year)) {
                 throw ValidationException::withMessages([
-                    'period' => ['Choose a real calendar date for the billing month.'],
+                    'period' => ['Choose a real calendar month or date.'],
                 ]);
+            }
+
+            // Backward compatibility with previous manual clients that sent
+            // YYYY-MM-DD in `period`.
+            if (strlen($periodInput) === 10) {
+                if ($selectedDueDate !== null && $selectedDueDate !== $periodInput) {
+                    throw ValidationException::withMessages(['due_date' => ['The due date must match the date selected for the billing period.']]);
+                }
+                $selectedDueDate ??= $periodInput;
             }
         }
 
-        $landlordId = $request->user()->isAdmin() ? null : $request->user()->id;
+        if ($selectedDueDate !== null) {
+            [$year, $month, $day] = array_map('intval', explode('-', $selectedDueDate));
+            if (! checkdate($month, $day, $year)) {
+                throw ValidationException::withMessages(['due_date' => ['Choose a real calendar due date.']]);
+            }
+            if ($periodInput !== null && substr($periodInput, 0, 7) !== substr($selectedDueDate, 0, 7)) {
+                throw ValidationException::withMessages(['due_date' => ['The invoice due date must be within the selected billing month.']]);
+            }
+        }
 
-        $period = isset($data['period']) ? substr($data['period'], 0, 7) : null;
-        return response()->json($generator->generate($period, $landlordId));
+        // This endpoint is landlord-only; always scope generation to that landlord.
+        $landlordId = $request->user()->id;
+
+        $period = $periodInput !== null
+            ? substr($periodInput, 0, 7)
+            : ($selectedDueDate !== null ? substr($selectedDueDate, 0, 7) : null);
+
+        return response()->json($generator->generate($period, $landlordId, $selectedDueDate));
     }
 
     public function index(Request $request)
@@ -56,7 +89,7 @@ class InvoiceController extends Controller
             $query->whereHas('lease', fn ($q) => $q->where('tenant_id', $user->id));
         } elseif ($user->isLandlord()) {
             $query->whereHas('lease', fn ($q) => $q->where('landlord_id', $user->id));
-        } elseif (! $user->isAdmin()) {
+        } else {
             abort(403);
         }
 
@@ -119,12 +152,13 @@ class InvoiceController extends Controller
             : response()->json(['data' => null]);
     }
 
-    public function pay(StorePaymentRequest $request, Invoice $invoice)
+    public function pay(StorePaymentRequest $request, Invoice $invoice, TenantActiveRental $tenantRental, RoomAvailabilityService $availability, UpfrontPaymentWorkflow $upfrontWorkflow)
     {
-        abort_unless($request->user()->isAdmin() || $request->user()->can('pay', $invoice), 403);
+        abort_unless($request->user()->can('pay', $invoice), 403);
 
         $amount = $request->validated('amount');
-        DB::transaction(function () use ($request, $invoice, $amount) {
+        DB::transaction(function () use ($request, $invoice, $amount, $tenantRental, $availability, $upfrontWorkflow) {
+            $tenantRental->lockTenant((int) $invoice->lease()->value('tenant_id'));
             $lockedInvoice = Invoice::whereKey($invoice->id)->lockForUpdate()->firstOrFail();
             $remaining = (float) $lockedInvoice->remainingBalance();
             if ($lockedInvoice->status === Invoice::PAID) {
@@ -145,6 +179,7 @@ class InvoiceController extends Controller
 
             $lockedInvoice->amount_paid = bcadd((string) $lockedInvoice->amount_paid, (string) $amount, 2);
             $lockedInvoice->refreshPaymentStatus();
+            $upfrontWorkflow->activateLeaseIfSettled($lockedInvoice, $availability);
         });
 
         $invoice->refresh();
@@ -177,12 +212,13 @@ class InvoiceController extends Controller
         return new InvoiceResource($invoice->fresh(['lease.room', 'charges', 'payments']));
     }
 
-    public function simulatePay(StoreSimulatedPaymentRequest $request, Invoice $invoice)
+    public function simulatePay(StoreSimulatedPaymentRequest $request, Invoice $invoice, TenantActiveRental $tenantRental, RoomAvailabilityService $availability, UpfrontPaymentWorkflow $upfrontWorkflow)
     {
         $data = $request->validated();
         $amount = number_format((float) $data['amount'], 2, '.', '');
 
-        [$payment, $idempotent] = DB::transaction(function () use ($request, $invoice, $data, $amount) {
+        [$payment, $idempotent] = DB::transaction(function () use ($request, $invoice, $data, $amount, $tenantRental, $availability, $upfrontWorkflow) {
+            $tenantRental->lockTenant((int) $request->user()->id);
             $lockedInvoice = Invoice::with('lease')->whereKey($invoice->id)->lockForUpdate()->firstOrFail();
             abort_unless($lockedInvoice->lease?->tenant_id === $request->user()->id, 403);
 
@@ -224,6 +260,7 @@ class InvoiceController extends Controller
             if (! $failed) {
                 $lockedInvoice->amount_paid = bcadd((string) $lockedInvoice->amount_paid, $amount, 2);
                 $lockedInvoice->refreshPaymentStatus();
+                $upfrontWorkflow->activateLeaseIfSettled($lockedInvoice, $availability);
 
                 \App\Models\Notification::create([
                     'user_id' => $request->user()->id,
@@ -241,6 +278,7 @@ class InvoiceController extends Controller
                         'data' => ['invoice_id' => $lockedInvoice->id, 'payment_reference' => $payment->reference_number, 'tenant_id' => $request->user()->id],
                     ]);
                 }
+
             } else {
                 \App\Models\Notification::create([
                     'user_id' => $request->user()->id,

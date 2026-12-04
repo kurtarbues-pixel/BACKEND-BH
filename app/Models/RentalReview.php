@@ -4,6 +4,7 @@ namespace App\Models;
 
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
+use Illuminate\Database\Eloquent\Relations\HasMany;
 
 class RentalReview extends Model
 {
@@ -12,4 +13,5 @@ class RentalReview extends Model
     public function lease(): BelongsTo { return $this->belongsTo(Lease::class); }
     public function room(): BelongsTo { return $this->belongsTo(Room::class); }
     public function tenant(): BelongsTo { return $this->belongsTo(User::class, 'tenant_id'); }
+    public function reports(): HasMany { return $this->hasMany(RentalReviewReport::class, 'review_id'); }
 }

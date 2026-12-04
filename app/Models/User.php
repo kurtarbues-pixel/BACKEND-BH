@@ -60,6 +60,16 @@ class User extends Authenticatable
         return $this->hasMany(Lease::class, 'tenant_id');
     }
 
+    public function tenantLeaveRequests(): HasMany
+    {
+        return $this->hasMany(LeaveRequest::class, 'tenant_id');
+    }
+
+    public function landlordLeaveRequests(): HasMany
+    {
+        return $this->hasMany(LeaveRequest::class, 'landlord_id');
+    }
+
     public function landlordLeases(): HasMany
     {
         return $this->hasMany(Lease::class, 'landlord_id');

@@ -46,11 +46,15 @@ class BusinessTimezoneTest extends TestCase
 
         $this->postJson("/api/rooms/{$room->id}/inquiries", [
             'message' => 'I would like to rent this room.',
+            'renter_type' => 'student', 'occupant_arrangement' => 'alone', 'expected_length_of_stay' => '6 months',
+            'requested_spaces' => 1,
             'desired_start_date' => '2026-11-15',
         ])->assertCreated()->assertJsonPath('data.desired_start_date', '2026-11-15');
 
         $this->postJson("/api/rooms/{$room->id}/inquiries", [
             'message' => 'I would like to rent this room next day.',
+            'renter_type' => 'student', 'occupant_arrangement' => 'alone', 'expected_length_of_stay' => '6 months',
+            'requested_spaces' => 1,
             'desired_start_date' => '2026-11-14',
         ])->assertUnprocessable()->assertJsonValidationErrors('desired_start_date');
     }
@@ -68,25 +72,22 @@ class BusinessTimezoneTest extends TestCase
         ])->assertCreated()->assertJsonPath('block.reason', 'QA midnight boundary');
     }
 
-    public function test_move_in_inspection_accepts_manila_today_and_keeps_recorded_timestamp_utc(): void
+    public function test_lease_ending_uses_manila_date_while_utc_is_still_yesterday(): void
     {
         $landlord = User::factory()->landlord()->create();
         $tenant = User::factory()->tenant()->create();
-        $room = Room::factory()->create(['landlord_id' => $landlord->id]);
+        $room = Room::factory()->create(['landlord_id' => $landlord->id, 'status' => 'occupied']);
         $lease = Lease::create([
             'room_id' => $room->id, 'tenant_id' => $tenant->id, 'landlord_id' => $landlord->id,
-            'start_date' => '2026-11-15', 'monthly_rent' => 4500, 'status' => 'active',
+            'start_date' => '2026-11-01', 'monthly_rent' => 4500, 'status' => 'active',
             'active_room_id' => $room->id, 'agreement_status' => 'accepted',
         ]);
 
         Sanctum::actingAs($landlord);
-        $this->postJson("/api/leases/{$lease->id}/inspections", [
-            'kind' => 'move_in', 'inspection_date' => '2026-11-15', 'condition' => 'Clean and ready.',
-        ])->assertOk();
-
-        $inspection = $lease->inspections()->firstOrFail();
-        $this->assertSame('2026-11-15', $inspection->inspection_date->toDateString());
-        $this->assertSame('2026-11-14 16:05:00', $inspection->completed_at->utc()->toDateTimeString());
+        $this->postJson("/api/leases/{$lease->id}/end")->assertOk()->assertJsonPath('lease.status', 'ended');
+        $this->assertSame('2026-11-15', $lease->fresh()->end_date->toDateString());
+        $this->assertSame('available', $room->fresh()->status);
+        $this->assertSame('2026-11-14 16:05:00', now()->toDateTimeString());
     }
 
     public function test_invoice_generator_uses_manila_month_at_utc_month_boundary(): void

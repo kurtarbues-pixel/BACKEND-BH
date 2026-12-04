@@ -25,12 +25,18 @@ class RoomController extends Controller
     public function index(RoomSearchRequest $request)
     {
         $user = $request->user();
-        $query = Room::query()->with(['images', 'landlord.role'])->filter($request->validated());
+        $query = Room::query()->with(['images', 'landlord.role', 'currentLeases.tenant:id,name'])->filter($request->validated());
 
         if ($user?->isLandlord()) {
             $query->where('landlord_id', $user->id);
         } elseif (! $user?->isAdmin()) {
-            $query->where('status', 'available');
+            // Partial individual-space and stale legacy occupied listings remain
+            // browseable; the resource derives their real available-space count.
+            $query->where(function ($visible) {
+                $visible->whereIn('status', ['available', 'reserved'])
+                    ->orWhere(fn ($individual) => $individual->where('status', 'occupied')->where('rental_arrangement', 'individual_space'))
+                    ->orWhere(fn ($stale) => $stale->where('status', 'occupied')->whereDoesntHave('currentLeases'));
+            });
         }
 
         $rooms = $query->latest()->paginate($request->integer('per_page', 9));
@@ -38,10 +44,10 @@ class RoomController extends Controller
         return RoomResource::collection($rooms);
     }
 
-    public function show(Room $room)
+    public function show(Request $request, Room $room)
     {
         $this->authorize('view', $room);
-        $room->load(['images', 'landlord.role']);
+        $room->load(['images', 'landlord.role', 'currentLeases.tenant:id,name']);
 
         return new RoomResource($room);
     }
@@ -52,14 +58,19 @@ class RoomController extends Controller
         $data = $request->validated();
         $data['landlord_id'] = $request->user()->id;
         $data['status'] = $data['status'] ?? 'available';
+        $data['rental_arrangement'] = $data['rental_arrangement'] ?? 'entire_room';
         $data['amenities'] = $data['amenities'] ?? [];
+        $data['room_number'] = filled($data['room_number'] ?? null) ? trim($data['room_number']) : null;
+        if (filled($data['street_landmark'] ?? null)) {
+            $data['location'] = $data['street_landmark'];
+        }
 
-        $exists = Room::where('landlord_id', $request->user()->id)
+        $exists = $data['room_number'] !== null && Room::where('landlord_id', $request->user()->id)
             ->where('room_number', $data['room_number'])
             ->exists();
         if ($exists) {
             throw ValidationException::withMessages([
-                'room_number' => 'You already have a room with this number.',
+                'room_number' => 'You already have a listing with this unit or space identifier.',
             ]);
         }
 
@@ -74,10 +85,41 @@ class RoomController extends Controller
     public function update(UpdateRoomRequest $request, Room $room)
     {
         abort_unless($request->user()->isAdmin() || $request->user()->can('update', $room), 403);
-        $room->update($request->validated());
+        $data = $request->validated();
+        $room = \Illuminate\Support\Facades\DB::transaction(function () use ($data, $room) {
+        $room = Room::query()->whereKey($room->id)->lockForUpdate()->firstOrFail();
+        if (array_key_exists('room_number', $data)) {
+            $data['room_number'] = filled($data['room_number']) ? trim($data['room_number']) : null;
+            $duplicateIdentifier = $data['room_number'] !== null && Room::where('landlord_id', $room->landlord_id)
+                ->where('room_number', $data['room_number'])
+                ->where('id', '!=', $room->id)
+                ->exists();
+            if ($duplicateIdentifier) {
+                throw ValidationException::withMessages([
+                    'room_number' => 'You already have a listing with this unit or space identifier.',
+                ]);
+            }
+        }
+        if (array_key_exists('street_landmark', $data)) {
+            $data['location'] = $data['street_landmark'];
+        } elseif (array_key_exists('location', $data)) {
+            // Preserve compatibility with older clients that only submit a single location string.
+            $data['street_landmark'] = $data['location'];
+            $data['province'] = $data['province_code'] = $data['province_type'] = null;
+            $data['city_municipality'] = $data['city_municipality_code'] = null;
+            $data['barangay'] = $data['barangay_code'] = null;
+        }
+        $nextArrangement = $data['rental_arrangement'] ?? $room->rental_arrangement ?? 'entire_room';
+        $nextCapacity = (int) ($data['capacity'] ?? $room->capacity ?? 1);
+        if ($nextArrangement === 'individual_space') {
+            app(RoomAvailabilityService::class)->assertCapacityContainsExistingCommitments($room, $nextCapacity);
+        }
+        $room->update($data);
+        return $room->fresh(['images', 'landlord.role']);
+        });
         ActivityLogger::log('room.updated', $room);
 
-        return new RoomResource($room->fresh(['images', 'landlord.role']));
+        return new RoomResource($room);
     }
 
     public function destroy(Request $request, Room $room)
@@ -179,6 +221,8 @@ class RoomController extends Controller
         }
 
         $image->delete();
+        // Remove the file only after its database reference has been removed.
+        // Missing files are harmless; the listing will no longer reference them.
         Storage::disk('public')->delete($image->path);
 
         ActivityLogger::log('room.images.deleted', $room, ['image_id' => $image->id]);
@@ -197,6 +241,7 @@ class RoomController extends Controller
         $validated = $request->validate([
             'image' => ['required', 'file', 'image', 'mimes:jpg,jpeg,png,webp', 'max:2048'],
         ]);
+
         $newPath = $validated['image']->store('rooms/'.$room->id, 'public');
         if (! $newPath) {
             throw new \RuntimeException('The server could not save the replacement room photo.');
@@ -217,23 +262,26 @@ class RoomController extends Controller
             throw $exception;
         }
 
+        // Keep the previous photo until its replacement has been saved successfully.
         Storage::disk('public')->delete($oldPath);
         ActivityLogger::log('room.images.replaced', $room, ['image_id' => $image->id]);
 
         return new RoomResource($room->fresh(['images', 'landlord.role']));
     }
 
-    public function checkAvailability(Request $request, Room $room)
+    public function checkAvailability(Request $request, Room $room, RoomAvailabilityService $availability)
     {
-        abort_unless($request->user()->isAdmin() || $request->user()->isLandlord() || $room->status === 'available', 404);
-        $hasActive = \App\Models\Lease::where('active_room_id', $room->id)->exists();
-        $isAvailable = ($room->status === 'available') && ! $hasActive;
+        $summary = $availability->capacitySummary($room);
+        abort_unless($request->user()->isAdmin() || $request->user()->isLandlord() || ($room->status !== 'maintenance' && $summary['available_spaces'] > 0), 404);
+        $isAvailable = $room->status !== 'maintenance' && $summary['available_spaces'] > 0;
 
         return response()->json([
             'room_id' => $room->id,
             'room_number' => $room->room_number,
             'status' => $room->status,
             'is_available' => $isAvailable,
+            'rental_arrangement' => $room->rental_arrangement ?? 'entire_room',
+            ...$summary,
         ]);
     }
 
@@ -252,7 +300,12 @@ class RoomController extends Controller
             'room_id' => $room->id,
             'start_date' => $dates['start_date'],
             'end_date' => $dates['end_date'],
-            'days' => $availability->calendar($room, $dates['start_date'], $dates['end_date']),
+            'days' => $availability->calendar(
+                $room,
+                $dates['start_date'],
+                $dates['end_date'],
+                $request->user()->isLandlord() && (int) $room->landlord_id === (int) $request->user()->id,
+            ),
             'blocks' => $request->user()->isAdmin() || $request->user()->isLandlord()
                 ? $room->availabilityBlocks()->whereDate('start_date', '<=', $dates['end_date'])->whereDate('end_date', '>=', $dates['start_date'])->get()
                 : [],
@@ -264,7 +317,7 @@ class RoomController extends Controller
         return \Illuminate\Support\Facades\DB::transaction(function () use ($request, $room, $availability) {
             $lockedRoom = Room::whereKey($room->id)->lockForUpdate()->firstOrFail();
             $data = $request->validated();
-            $availability->assertAvailable($lockedRoom, $data['start_date'], $data['end_date']);
+            $availability->assertAvailable($lockedRoom, $data['start_date'], $data['end_date'], null, null, max(1, (int) ($lockedRoom->capacity ?: 1)));
             $block = RoomAvailabilityBlock::create([
                 'room_id' => $lockedRoom->id,
                 'created_by' => $request->user()->id,

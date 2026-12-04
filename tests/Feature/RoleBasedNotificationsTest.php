@@ -24,6 +24,8 @@ class RoleBasedNotificationsTest extends TestCase
         Sanctum::actingAs($tenant);
         $this->postJson("/api/rooms/{$room->id}/inquiries", [
             'message' => 'I am interested in renting this room.',
+            'renter_type' => 'student', 'occupant_arrangement' => 'alone', 'expected_length_of_stay' => '6 months', 'desired_start_date' => \App\Support\BusinessTime::date(),
+            'requested_spaces' => 1,
         ])->assertCreated();
 
         $this->assertSame(1, Notification::where('user_id', $owner->id)->where('type', 'inquiry.new')->count());

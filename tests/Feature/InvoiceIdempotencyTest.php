@@ -79,7 +79,13 @@ class InvoiceIdempotencyTest extends TestCase
         $this->assertSame(3, $invoice->charges()->count());
         $this->assertSame(1, PendingCharge::where('status', 'pending')->count());
         $this->assertSame($invoice->id, PendingCharge::where('description', 'Electricity')->value('invoice_id'));
-        $this->assertDatabaseHas('notifications', ['user_id' => $tenant->id, 'type' => 'invoice.new']);
+        $tenantNotice = \App\Models\Notification::where('user_id', $tenant->id)
+            ->where('type', 'invoice.new')
+            ->firstOrFail();
+        $this->assertSame('New Billing Statement ('.$period.')', $tenantNotice->title);
+        $this->assertSame($invoice->id, (int) data_get($tenantNotice->data, 'invoice_id'));
+        $this->assertSame($lease->id, (int) data_get($tenantNotice->data, 'lease_id'));
+        $this->assertDatabaseHas('notifications', ['user_id' => $landlord->id, 'type' => 'invoice.new']);
         $this->assertDatabaseHas('notifications', ['user_id' => $landlord->id, 'type' => 'invoice.new']);
         $this->assertDatabaseMissing('notifications', ['user_id' => $admin->id, 'type' => 'system.invoice']);
         $this->assertSame(1, \App\Models\Notification::where('user_id', $tenant->id)->where('type', 'invoice.new')->count());
@@ -129,6 +135,7 @@ class InvoiceIdempotencyTest extends TestCase
             ->assertJsonPath('created', 1);
 
         $this->assertSame(1, $ownLease->invoices()->where('billing_period', '2026-11')->count());
+        $this->assertSame('2026-11-18', $ownLease->invoices()->where('billing_period', '2026-11')->firstOrFail()->due_date->toDateString());
         $this->assertSame(0, $otherLease->invoices()->where('billing_period', '2026-11')->count());
 
         $otherInvoice = Invoice::create([
@@ -149,12 +156,72 @@ class InvoiceIdempotencyTest extends TestCase
         $this->assertSame('0.00', $otherInvoice->fresh()->amount_paid);
         $this->assertSame(0, $otherInvoice->payments()->count());
 
-        // A different selected day in the same month must not create a duplicate invoice.
+        // A different selected day in the same month updates the due date without
+        // creating a duplicate invoice.
         $this->postJson('/api/invoices/generate', ['period' => '2026-11-27'])
             ->assertOk()
             ->assertJsonPath('period', '2026-11')
             ->assertJsonPath('created', 0);
         $this->assertSame(1, $ownLease->invoices()->where('billing_period', '2026-11')->count());
+        $this->assertSame('2026-11-27', $ownLease->invoices()->where('billing_period', '2026-11')->firstOrFail()->due_date->toDateString());
+    }
+
+    public function test_manual_invoice_generation_saves_and_returns_the_selected_due_date(): void
+    {
+        $landlord = User::factory()->landlord()->create();
+        $tenant = User::factory()->tenant()->create();
+        $room = Room::factory()->create(['landlord_id' => $landlord->id, 'price' => 4200]);
+        $lease = Lease::create([
+            'room_id' => $room->id,
+            'tenant_id' => $tenant->id,
+            'landlord_id' => $landlord->id,
+            'start_date' => '2026-11-01',
+            'monthly_rent' => 4200,
+            'status' => 'active',
+            'active_room_id' => $room->id,
+        ]);
+
+        Sanctum::actingAs($landlord);
+
+        foreach ([
+            '2026-12-06' => '2026-12',
+            '2026-12-01' => '2026-12',
+            '2027-01-05' => '2027-01',
+        ] as $selectedDate => $billingPeriod) {
+            $response = $this->postJson('/api/invoices/generate', [
+                'period' => $billingPeriod,
+                'due_date' => $selectedDate,
+            ])
+                ->assertOk()
+                ->assertJsonPath('period', $billingPeriod)
+                ->assertJsonPath('due_date', $selectedDate);
+
+            $invoice = $lease->invoices()->where('billing_period', $billingPeriod)->firstOrFail();
+            $this->assertSame($selectedDate, $invoice->due_date->toDateString());
+
+            $this->getJson('/api/invoices')
+                ->assertOk()
+                ->assertJsonFragment([
+                    'id' => $invoice->id,
+                    'billing_period' => $billingPeriod,
+                    'due_date' => $selectedDate,
+                ]);
+
+            $this->getJson('/api/invoices/'.$invoice->id)
+                ->assertOk()
+                ->assertJsonPath('data.due_date', $selectedDate);
+        }
+    }
+
+    public function test_manual_invoice_due_date_must_belong_to_the_selected_billing_month(): void
+    {
+        $landlord = User::factory()->landlord()->create();
+        Sanctum::actingAs($landlord);
+
+        $this->postJson('/api/invoices/generate', [
+            'period' => '2026-12',
+            'due_date' => '2027-01-05',
+        ])->assertUnprocessable()->assertJsonValidationErrors('due_date');
     }
 
     public function test_invoice_generation_rejects_impossible_selected_dates(): void

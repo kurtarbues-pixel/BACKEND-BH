@@ -15,6 +15,8 @@ class BillingDocumentPdf
         $lines = [
             'BOARDEASE RENTAL INVOICE',
             'Invoice number: INV-'.str_pad((string) $invoice->id, 6, '0', STR_PAD_LEFT),
+            'Invoice type: '.$this->invoiceTypeLabel($invoice),
+            $invoice->description ? 'Description: '.$invoice->description : '',
             'Billing period: '.$invoice->billing_period,
             'Tenant: '.($lease?->tenant?->name ?? 'Tenant'),
             'Tenant email: '.($lease?->tenant?->email ?? 'Not provided'),
@@ -23,12 +25,12 @@ class BillingDocumentPdf
             'Landlord email: '.($lease?->landlord?->email ?? 'Not provided'),
             'Landlord phone: '.($lease?->landlord?->phone ?? 'Not provided'),
             'Room: '.($room?->room_number ?? '—').' - '.($room?->title ?? 'Rental room'),
-            'Property / location: '.($room?->location ?? 'Not provided'),
+            'Property / location: '.($room?->formattedLocation() ?? 'Not provided'),
             'Due date: '.$invoice->due_date?->toDateString(),
             'Payment status: '.strtoupper((string) $invoice->status),
             '',
-            'RENT AND ADDITIONAL CHARGES',
-            'Base rent: PHP '.number_format((float) $invoice->base_rent, 2),
+            $invoice->invoice_type === Invoice::REGULAR ? 'RENT AND ADDITIONAL CHARGES' : 'UPFRONT PAYMENT',
+            ($invoice->invoice_type === Invoice::REGULAR ? 'Base rent' : $this->invoiceTypeLabel($invoice)).': PHP '.number_format((float) $invoice->base_rent, 2),
             'Additional charge itemization (included in the subtotal below):',
         ];
         if ($invoice->charges->isEmpty()) {
@@ -43,7 +45,10 @@ class BillingDocumentPdf
                 .' | PHP '.number_format((float) $charge->amount, 2);
         }
         $lines[] = 'Additional charges subtotal: PHP '.number_format((float) $invoice->additional_charges_total, 2);
-        $lines[] = 'Invoice total - base rent plus additional charges: PHP '.number_format((float) $invoice->total_amount_due, 2);
+        $totalLabel = $invoice->invoice_type === Invoice::REGULAR
+            ? 'Invoice total - base rent plus additional charges: '
+            : 'Upfront payment total: ';
+        $lines[] = $totalLabel.'PHP '.number_format((float) $invoice->total_amount_due, 2);
         $lines[] = 'Amount paid: PHP '.number_format((float) $invoice->amount_paid, 2);
         $lines[] = 'Remaining balance: PHP '.number_format((float) $invoice->remainingBalance(), 2);
         $lines[] = 'Invoice status: '.strtoupper((string) $invoice->status);
@@ -84,9 +89,11 @@ class BillingDocumentPdf
             'Landlord: '.($lease?->landlord?->name ?? 'Landlord'),
             'Room: '.($lease?->room?->room_number ?? '—').' - '.($lease?->room?->title ?? 'Rental room'),
             'Invoice number: INV-'.str_pad((string) ($invoice?->id ?? ''), 6, '0', STR_PAD_LEFT).'  |  Billing period '.($invoice?->billing_period ?? ''),
+            'Payment category: '.$this->invoiceTypeLabel($invoice),
+            $invoice?->description ? 'Description: '.$invoice->description : '',
             '',
             'INVOICE BREAKDOWN',
-            'Monthly rent: PHP '.number_format((float) ($invoice?->base_rent ?? 0), 2),
+            ($invoice?->invoice_type === Invoice::REGULAR ? 'Monthly rent' : $this->invoiceTypeLabel($invoice)).': PHP '.number_format((float) ($invoice?->base_rent ?? 0), 2),
         ];
         foreach ($invoice?->charges ?? [] as $charge) {
             $category = $charge->utility_type
@@ -106,6 +113,17 @@ class BillingDocumentPdf
         }
 
         return $this->render($lines);
+    }
+
+    private function invoiceTypeLabel(?Invoice $invoice): string
+    {
+        return match ($invoice?->invoice_type) {
+            Invoice::FIRST_MONTH_RENT => "First month's rent",
+            Invoice::SECURITY_DEPOSIT => 'Security deposit',
+            Invoice::RESERVATION_FEE => 'Reservation fee',
+            Invoice::OTHER_UPFRONT => $invoice->description ?: 'Other agreed upfront charge',
+            default => 'Regular rent and charges',
+        };
     }
 
     private function render(array $sourceLines): string

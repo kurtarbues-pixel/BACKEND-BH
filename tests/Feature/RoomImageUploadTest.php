@@ -92,7 +92,6 @@ class RoomImageUploadTest extends TestCase
 
         Storage::disk('public')->put("rooms/{$room->id}/img1.jpg", 'image 1');
         Storage::disk('public')->put("rooms/{$room->id}/img2.jpg", 'image 2');
-
         $image1 = RoomImage::create([
             'room_id' => $room->id,
             'path' => 'rooms/'.$room->id.'/img1.jpg',

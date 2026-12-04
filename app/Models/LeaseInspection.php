@@ -5,6 +5,10 @@ namespace App\Models;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
 
+/**
+ * Legacy historical data model. Inspection records remain stored for preservation,
+ * but the inspection workflow and its API have been retired.
+ */
 class LeaseInspection extends Model
 {
     protected $fillable = [

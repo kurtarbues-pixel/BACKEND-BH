@@ -14,11 +14,14 @@ class TenantActiveRental
         return User::query()->whereKey($tenantId)->lockForUpdate()->firstOrFail();
     }
 
-    public function assertNoActiveLease(int $tenantId): void
+    public function assertNoActiveLease(int $tenantId, ?int $exceptLeaseId = null): void
     {
-        if (Lease::query()->where('tenant_id', $tenantId)->where('status', 'active')->exists()) {
+        if (Lease::query()->where('tenant_id', $tenantId)->when($exceptLeaseId, fn ($query) => $query->where('id', '!=', $exceptLeaseId))->where(function ($query) {
+            $query->where('status', 'active')
+                ->orWhere(fn ($draft) => $draft->where('status', 'draft')->where('agreement_status', 'accepted'));
+        })->exists()) {
             throw ValidationException::withMessages([
-                'rental' => 'You already have an active rental. You can apply for another room after your current lease has officially ended.',
+                'rental' => 'You already have an active rental or an accepted lease awaiting required upfront payment. You can apply for another room after that rental has officially ended.',
             ]);
         }
     }

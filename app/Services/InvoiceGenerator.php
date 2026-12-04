@@ -13,15 +13,16 @@ use Illuminate\Validation\ValidationException;
 
 class InvoiceGenerator
 {
-    public function generate(?string $period = null, ?int $landlordId = null): array
+    public function generate(?string $period = null, ?int $landlordId = null, ?string $selectedDueDate = null): array
     {
         $period = $period ?: BusinessTime::period();
         $periodStart = Carbon::createFromFormat('!Y-m', $period, BusinessTime::timezone())->startOfMonth();
         $periodEnd = $periodStart->copy()->endOfMonth();
-        $dueDate = $periodStart->copy()->addMonth()->addDays(4)->toDateString();
+        $dueDate = $selectedDueDate ?? $periodStart->copy()->addMonth()->addDays(4)->toDateString();
 
         $created = 0;
         $updated = 0;
+        $skippedPaid = 0;
 
         $leases = Lease::query()
             ->where('status', 'active')
@@ -33,11 +34,12 @@ class InvoiceGenerator
             ->get();
 
         foreach ($leases as $lease) {
-            DB::transaction(function () use ($lease, $period, $dueDate, &$created, &$updated) {
+            DB::transaction(function () use ($lease, $period, $dueDate, &$created, &$updated, &$skippedPaid) {
                 $locked = Lease::whereKey($lease->id)->lockForUpdate()->first();
 
                 $invoice = Invoice::where('lease_id', $locked->id)
                     ->where('billing_period', $period)
+                    ->where('invoice_type', Invoice::REGULAR)
                     ->lockForUpdate()
                     ->first();
 
@@ -61,15 +63,28 @@ class InvoiceGenerator
                         ]);
                     }
 
+                    // Paid statements are immutable: explain that a requested
+                    // date was not applied instead of silently changing history.
+                    $skippedPaid++;
                     return;
                 }
 
                 if (! $invoice) {
-                    $total = bcadd((string) $locked->monthly_rent, $pendingTotal, 2);
+                    $firstMonthAlreadyBilled = Invoice::query()
+                        ->where('lease_id', $locked->id)
+                        ->where('billing_period', $period)
+                        ->where('invoice_type', Invoice::FIRST_MONTH_RENT)
+                        ->exists();
+                    $baseRent = $firstMonthAlreadyBilled ? '0.00' : (string) $locked->monthly_rent;
+                    $total = bcadd($baseRent, $pendingTotal, 2);
+                    if (bccomp($total, '0.00', 2) <= 0) {
+                        return;
+                    }
                     $invoice = Invoice::create([
                         'lease_id' => $locked->id,
                         'billing_period' => $period,
-                        'base_rent' => $locked->monthly_rent,
+                        'invoice_type' => Invoice::REGULAR,
+                        'base_rent' => $baseRent,
                         'additional_charges_total' => $pendingTotal,
                         'total_amount_due' => $total,
                         'amount_paid' => 0,
@@ -97,7 +112,9 @@ class InvoiceGenerator
                     $invoice->update([
                         'additional_charges_total' => $additional,
                         'total_amount_due' => bcadd((string) $invoice->base_rent, $additional, 2),
+                        'due_date' => $dueDate,
                     ]);
+                    $invoice->refreshPaymentStatus();
                     $updated++;
                 }
 
@@ -133,8 +150,10 @@ class InvoiceGenerator
 
         return [
             'period' => $period,
+            'due_date' => $dueDate,
             'created' => $created,
             'updated' => $updated,
+            'skipped_paid' => $skippedPaid,
         ];
     }
 

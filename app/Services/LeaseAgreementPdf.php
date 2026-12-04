@@ -11,7 +11,7 @@ class LeaseAgreementPdf
 {
     public function generate(Lease $lease): string
     {
-        $lease->loadMissing(['room', 'tenant', 'landlord', 'charges', 'invoices', 'inspections']);
+        $lease->loadMissing(['room', 'tenant', 'landlord', 'charges', 'invoices']);
 
         $room = $lease->room;
         $tenant = $lease->tenant;
@@ -22,7 +22,6 @@ class LeaseAgreementPdf
             ->sortBy(['billing_period', 'id'])
             ->values();
         $invoices = $lease->invoices->sortBy(['billing_period', 'id'])->values();
-        $inspections = $lease->inspections->sortBy(['inspection_date', 'id'])->values();
 
         $lines = [
             ['type' => 'title', 'text' => 'BoardEase Lease Record'],
@@ -41,14 +40,35 @@ class LeaseAgreementPdf
             ['type' => 'line', 'text' => 'Room: '.($terms['room_number'] ?? $room?->room_number ?? 'Not recorded').' - '.($terms['room_title'] ?? $room?->title ?? 'Not recorded')],
             ['type' => 'line', 'text' => 'Room type: '.($room?->type ?: 'Not recorded')],
             ['type' => 'line', 'text' => 'Capacity: '.($room?->capacity ? (string) $room->capacity.' occupant(s)' : 'Not recorded')],
-            ['type' => 'line', 'text' => 'Property/location: '.($terms['location'] ?? $room?->location ?: 'Not recorded')],
+            ['type' => 'line', 'text' => 'Property/location: '.($terms['location'] ?? $room?->formattedLocation() ?: 'Not recorded')],
             ['type' => 'line', 'text' => 'Monthly rent: PHP '.$this->money($terms['monthly_rent'] ?? $lease->monthly_rent)],
             ['type' => 'line', 'text' => 'Lease start date: '.$this->date($terms['start_date'] ?? $lease->start_date)],
             ['type' => 'line', 'text' => 'Lease end date: '.$this->date($terms['end_date'] ?? $lease->end_date, 'Open-ended / not recorded')],
             ['type' => 'line', 'text' => 'Lease status: '.ucfirst((string) ($lease->status ?: 'Not recorded'))],
 
-            ['type' => 'section', 'text' => 'Payment schedule'],
+            ['type' => 'section', 'text' => 'Agreed upfront payments'],
         ];
+
+        $upfront = $terms['upfront_payments'] ?? [];
+        $upfrontRows = [
+            ["First month's rent", $upfront['first_month_rent'] ?? 0],
+            ['Security deposit', $upfront['security_deposit'] ?? 0],
+            ['Reservation fee', $upfront['reservation_fee'] ?? 0],
+            [$upfront['other_description'] ?? 'Other agreed upfront charge', $upfront['other_amount'] ?? 0],
+        ];
+        $hasUpfront = false;
+        foreach ($upfrontRows as [$label, $amount]) {
+            if ((float) $amount <= 0) continue;
+            $hasUpfront = true;
+            $lines[] = ['type' => 'line', 'text' => $label.': PHP '.$this->money($amount)];
+        }
+        if (! $hasUpfront) {
+            $lines[] = ['type' => 'line', 'text' => 'No upfront payment is required by the recorded offer.'];
+        } else {
+            $lines[] = ['type' => 'paragraph', 'text' => 'Required upfront invoices are payable through My Payments. A lease with required upfront payments activates only after all those invoices are paid.'];
+        }
+
+        $lines[] = ['type' => 'section', 'text' => 'Payment schedule'];
 
         if ($invoices->isNotEmpty()) {
             foreach ($invoices as $invoice) {
@@ -75,27 +95,10 @@ class LeaseAgreementPdf
         $lines[] = ['type' => 'section', 'text' => 'Room notes and recorded terms'];
         $lines[] = ['type' => 'paragraph', 'text' => 'Room description / notes: '.($room?->description ?: 'Not recorded.')];
         $lines[] = ['type' => 'line', 'text' => 'Amenities recorded: '.($amenities ?: 'Not recorded')];
-        $lines[] = ['type' => 'line', 'text' => 'Security deposit: Not recorded in the available lease data.'];
         $lines[] = ['type' => 'line', 'text' => 'House rules: No separate house-rules field is recorded. See room description / notes above.'];
         $lines[] = ['type' => 'paragraph', 'text' => 'Landlord responsibilities: No responsibility clause is recorded in the lease data.'];
         $lines[] = ['type' => 'paragraph', 'text' => 'Tenant responsibilities: No responsibility clause is recorded in the lease data.'];
-        $lines[] = ['type' => 'paragraph', 'text' => 'Maintenance and damage terms: No separate clause is recorded. The inspection records below reflect condition details stored in BoardEase.'];
-
-        $lines[] = ['type' => 'section', 'text' => 'Recorded inspections'];
-        if ($inspections->isEmpty()) {
-            $lines[] = ['type' => 'line', 'text' => 'No inspections are recorded for this lease.'];
-        } else {
-            foreach ($inspections as $inspection) {
-                $lines[] = ['type' => 'line', 'text' => ucfirst(str_replace('_', ' ', (string) $inspection->kind)).' inspection · '.$this->date($inspection->inspection_date).' · '.ucfirst((string) $inspection->status)];
-                $lines[] = ['type' => 'paragraph', 'text' => 'Condition: '.($inspection->condition ?: 'Not recorded')];
-                if ($inspection->notes) {
-                    $lines[] = ['type' => 'paragraph', 'text' => 'Notes: '.$inspection->notes];
-                }
-                if ((float) $inspection->damages_amount > 0 || $inspection->damage_description) {
-                    $lines[] = ['type' => 'paragraph', 'text' => 'Recorded damage: PHP '.$this->money($inspection->damages_amount).' · '.($inspection->damage_description ?: 'No description recorded')];
-                }
-            }
-        }
+        $lines[] = ['type' => 'paragraph', 'text' => 'Maintenance requests and any recorded damage charges are managed separately from this lease record.'];
 
         $accepted = $lease->agreement_status === 'accepted';
         $acceptanceStatus = match ($lease->agreement_status) {

@@ -17,6 +17,7 @@ class UpdateLeaseRequest extends FormRequest
             'start_date' => ['sometimes', 'required', 'date'],
             'end_date' => ['nullable', 'date', 'after:start_date'],
             'monthly_rent' => ['sometimes', 'required', 'numeric', 'min:0.01'],
+            'reserved_spaces' => ['sometimes', 'required', 'integer', 'min:1', 'max:100'],
         ];
     }
 }

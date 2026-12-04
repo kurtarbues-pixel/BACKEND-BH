@@ -23,7 +23,7 @@ class InquiryController extends Controller
     public function index(Request $request)
     {
         $user = $request->user();
-        $query = Inquiry::query()->with(['room.images', 'room.landlord.role', 'tenant.role']);
+        $query = Inquiry::query()->with(['room.images', 'room.landlord.role', 'tenant.role', 'lease']);
 
         if ($user->isTenant()) {
             $query->where('tenant_id', $user->id);
@@ -38,12 +38,6 @@ class InquiryController extends Controller
 
     public function store(StoreInquiryRequest $request, Room $room, RoomAvailabilityService $availability, TenantActiveRental $tenantRental)
     {
-        if ($room->status !== 'available') {
-            throw ValidationException::withMessages([
-                'room' => 'This room is not available.',
-            ]);
-        }
-
         $existing = Inquiry::where('room_id', $room->id)
             ->where('tenant_id', $request->user()->id)
             ->whereIn('status', [Inquiry::PENDING, Inquiry::APPROVED])
@@ -59,9 +53,6 @@ class InquiryController extends Controller
             $tenantRental->lockTenant($request->user()->id);
             $tenantRental->assertNoActiveLease($request->user()->id);
             $lockedRoom = Room::whereKey($room->id)->lockForUpdate()->firstOrFail();
-            if ($lockedRoom->status !== 'available') {
-                throw ValidationException::withMessages(['room' => 'This room is no longer available.']);
-            }
             if (Inquiry::where('room_id', $lockedRoom->id)->where('tenant_id', $request->user()->id)
                 ->whereIn('status', [Inquiry::PENDING, Inquiry::APPROVED])->exists()) {
                 throw ValidationException::withMessages(['room' => 'You already have an active application for this room.']);
@@ -72,14 +63,21 @@ class InquiryController extends Controller
                 $lockedRoom,
                 $data['desired_start_date'] ?? BusinessTime::date(),
                 $data['desired_end_date'] ?? null,
+                null,
+                null,
+                (int) ($data['requested_spaces'] ?? 1),
             );
 
             return Inquiry::create([
                 'room_id' => $lockedRoom->id,
                 'tenant_id' => $request->user()->id,
-                'message' => $data['message'],
+                'message' => $data['message'] ?? '',
+                'renter_type' => $data['renter_type'],
+                'occupant_arrangement' => $data['occupant_arrangement'],
+                'occupant_count' => $data['occupant_count'] ?? null,
                 'desired_start_date' => $data['desired_start_date'] ?? null,
                 'desired_end_date' => $data['desired_end_date'] ?? null,
+                'requested_spaces' => (int) ($data['requested_spaces'] ?? 1),
                 'status' => Inquiry::PENDING,
             ]);
         });
@@ -115,16 +113,38 @@ class InquiryController extends Controller
     public function approve(Request $request, Inquiry $inquiry, InquiryApprovalService $service)
     {
         $this->authorize('approve', $inquiry);
+        $terms = $request->validate([
+            'monthly_rent' => ['required', 'numeric', 'min:0.01', 'max:99999999.99'],
+            'start_date' => ['required', 'date_format:Y-m-d'],
+            'end_date' => ['nullable', 'date_format:Y-m-d', 'after:start_date'],
+            'upfront_payments' => ['sometimes', 'array:first_month_rent,security_deposit,reservation_fee,other_amount,other_description'],
+            'upfront_payments.first_month_rent' => ['sometimes', 'required', 'numeric', 'decimal:0,2', 'min:0.01', 'max:99999999.99'],
+            'upfront_payments.security_deposit' => ['sometimes', 'required', 'numeric', 'decimal:0,2', 'min:0.01', 'max:99999999.99'],
+            'upfront_payments.reservation_fee' => ['sometimes', 'required', 'numeric', 'decimal:0,2', 'min:0.01', 'max:99999999.99'],
+            'upfront_payments.other_amount' => ['sometimes', 'required', 'numeric', 'decimal:0,2', 'min:0.01', 'max:99999999.99'],
+            'upfront_payments.other_description' => ['required_with:upfront_payments.other_amount', 'string', 'max:255'],
+        ]);
 
         try {
-            $inquiry = $service->approve($inquiry, $request->validate([
-                'reason' => ['nullable', 'string', 'max:2000'],
-            ])['reason'] ?? null);
+            $result = $service->approve($inquiry, $terms);
         } catch (ConflictHttpException $e) {
             return response()->json(['message' => $e->getMessage(), 'code' => 'room_taken'], 409);
+        } catch (ValidationException $e) {
+            if (array_intersect(['dates', 'spaces'], array_keys($e->errors()))) {
+                return response()->json(['message' => 'Room capacity or availability changed. Review the updated listing before retrying.', 'code' => 'room_taken', 'errors' => $e->errors()], 409);
+            }
+            throw $e;
         }
 
-        return response()->json(['message' => 'Rental offer sent. The tenant has 24 hours to respond.', 'inquiry' => new InquiryResource($inquiry->load(['room.images', 'tenant.role']))]);
+        $preparedLease = $result['lease']?->load(['room.images', 'room.landlord', 'tenant.role', 'landlord.role', 'charges']);
+
+        return response()->json([
+            'message' => $result['created']
+                ? 'Lease prepared and sent to the tenant for review.'
+                : ($preparedLease ? 'This request already has a lease awaiting the tenant.' : 'This request already has an offer in progress.'),
+            'inquiry' => new InquiryResource($result['inquiry']->load(['room.images', 'tenant.role', 'lease'])),
+            'lease' => $preparedLease ? new LeaseResource($preparedLease) : null,
+        ]);
     }
 
     public function reject(Request $request, Inquiry $inquiry, InquiryApprovalService $service)
@@ -140,13 +160,15 @@ class InquiryController extends Controller
     {
         abort_unless($request->user()->isTenant() && $inquiry->tenant_id === $request->user()->id, 404);
         try {
-            $lease = $service->accept($inquiry, $request->ip());
+            $lease = $service->accept($inquiry);
         } catch (ConflictHttpException $e) {
             return response()->json(['message' => $e->getMessage(), 'code' => 'offer_unavailable'], 409);
         }
 
         return response()->json([
-            'message' => 'Rental offer and digital lease agreement accepted. Complete the move-in inspection with your landlord.',
+            'message' => $lease->agreement_status === 'pending'
+                ? 'Your lease terms are ready to review in My Rental.'
+                : 'The lease terms are available in My Rental.',
             'lease' => new LeaseResource($lease),
             'inquiry' => new InquiryResource($inquiry->fresh(['room.images', 'tenant.role'])),
         ]);

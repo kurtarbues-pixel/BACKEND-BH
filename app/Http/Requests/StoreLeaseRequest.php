@@ -19,6 +19,7 @@ class StoreLeaseRequest extends FormRequest
             'start_date' => ['required', 'date'],
             'end_date' => ['nullable', 'date', 'after:start_date'],
             'monthly_rent' => ['nullable', 'numeric', 'min:0.01'],
+            'reserved_spaces' => ['sometimes', 'integer', 'min:1', 'max:100'],
         ];
     }
 }

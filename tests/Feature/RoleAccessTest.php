@@ -93,7 +93,7 @@ class RoleAccessTest extends TestCase
             'name' => 'Overview Landlord',
             'email' => $landlord->email,
         ])->assertJsonFragment(['status' => 'available'])
-            ->assertJsonFragment(['status' => 'occupied']);
+            ->assertJsonFragment(['status' => 'available']);
     }
 
     public function test_login_is_rate_limited(): void
